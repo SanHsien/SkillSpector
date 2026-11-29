@@ -103,3 +103,7 @@ pwsh -File tools\dev_check.ps1          # 上面再加 pytest（排除 integrati
 上游自己的第三方套件授權清單見 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。本 fork 的
 授權與來源說明見 [`NOTICE.md`](NOTICE.md)。上游 CI 要求每筆 commit 都有 DCO sign-off
 （`git commit -s`），回貢前務必確認。
+
+---
+
+[![Support me on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/SanHsien)
