@@ -319,6 +319,8 @@ _CLAUDE_5_5_PROFILES = [
     "us.anthropic.claude-sonnet-5-5",
     "eu.anthropic.claude-sonnet-5-5",
     "global.anthropic.claude-sonnet-5-5",
+    "global.anthropic.claude-opus-5-6",
+    "global.anthropic.claude-sonnet-5-6",
 ]
 _REJECTING_MODELS = [
     *_CLAUDE_5_5_PROFILES,

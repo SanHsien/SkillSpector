@@ -49,7 +49,10 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
 
 
-@pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-sonnet-5-5"])
+@pytest.mark.parametrize(
+    "model",
+    ["claude-opus-5-5", "claude-sonnet-5-5", "claude-opus-5-6", "claude-sonnet-5-6"],
+)
 @pytest.mark.parametrize(
     "base_url", [None, "https://api.anthropic.com", "https://api.anthropic.com/"]
 )
@@ -68,7 +71,10 @@ def test_native_claude_55_accepts_default_temperature_in_request_and_provenance(
     assert chat_model_controls(llm)["temperature"] == 1.0
 
 
-@pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-sonnet-5-5"])
+@pytest.mark.parametrize(
+    "model",
+    ["claude-opus-5-5", "claude-sonnet-5-5", "claude-opus-5-6", "claude-sonnet-5-6"],
+)
 @pytest.mark.parametrize("temperature", ["0", "0.2", "0.999999"])
 def test_native_claude_55_rejects_nondefault_temperature(
     monkeypatch: pytest.MonkeyPatch, model: str, temperature: str
@@ -108,7 +114,10 @@ def test_native_endpoint_never_relaxes_gpt_6_1_sol_temperature_guard(
         AnthropicProvider().create_chat_model("gpt-6.1-sol", max_tokens=1_000)
 
 
-@pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-sonnet-5-5"])
+@pytest.mark.parametrize(
+    "model",
+    ["claude-opus-5-5", "claude-sonnet-5-5", "claude-opus-5-6", "claude-sonnet-5-6"],
+)
 def test_native_claude_55_omits_unrequested_temperature(model: str) -> None:
     llm = AnthropicProvider().create_chat_model(model, max_tokens=1_000)
 
@@ -117,7 +126,10 @@ def test_native_claude_55_omits_unrequested_temperature(model: str) -> None:
     assert chat_model_requested_controls(llm)["temperature"] is None
 
 
-@pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-sonnet-5-5"])
+@pytest.mark.parametrize(
+    "model",
+    ["claude-opus-5-5", "claude-sonnet-5-5", "claude-opus-5-6", "claude-sonnet-5-6"],
+)
 def test_anthropic_proxy_still_rejects_default_temperature(
     monkeypatch: pytest.MonkeyPatch, model: str
 ) -> None:

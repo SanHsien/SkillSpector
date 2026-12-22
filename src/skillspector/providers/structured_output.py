@@ -50,10 +50,17 @@ FORCED_TOOL_CALL_REJECTED_MODELS = (
     "claude-mythos-5-1",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
 )
 
 # Bare model names documented to reject sampling controls (``temperature``) with HTTP 400.
-SAMPLING_REJECTED_MODELS = ("claude-opus-5-5", "claude-sonnet-5-5")
+SAMPLING_REJECTED_MODELS = (
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
+)
 
 # A Claude model name ending an identifier, at its start or after a ``-``/``.``
 # routing prefix (``bedrock-claude-...``, ``us.anthropic.claude-...``).
