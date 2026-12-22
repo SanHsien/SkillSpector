@@ -52,8 +52,9 @@ YARA 簽章 + OSV.dev 即時 CVE 查詢），Stage 2 可選的 LLM 語意分析�
   維護者在**當次對話**明確同意回貢上游。`gh` 在 fork clone 的預設 repo 就是上游，先
   `gh repo set-default SanHsien/SkillSpector`；`.cursor/rules/no-upstream-pr.mdc` 有機器可讀
   版本。
-- **不開分支、不開 PR**：日常修改驗證通過後直接推 `origin/main`；`upstream/main` 只 fetch、
-  不推送、不 force-push、不刪除。
+- **分支＋worktree 開發，不開 PR**（SSOT `GLOBAL_RULES.md` 第 20 條）：worktree 開在
+  `D:\AgentData\worktrees\SkillSpector\<任務名>`、小步 commit、驗證通過才 `merge --ff-only`
+  回 main 再推 `origin/main`；`upstream/main` 只 fetch、不推送、不 force-push、不刪除。
 - **Windows 開發環境**：`uv sync --all-extras` 裝好含 `dev`／`mcp`／`langgraph-dev` 三個
   extras 的完整開發環境。上游的 `Makefile` 是 POSIX sh 語法（`command -v`、`rm -rf`、
   `find`），在 Windows 原生（非 WSL2）跑不動；本 fork 的 canonical gate 是
