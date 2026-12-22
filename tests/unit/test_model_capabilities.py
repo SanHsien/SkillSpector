@@ -62,7 +62,12 @@ class Verdict(BaseModel):
     ok: bool
 
 
-_CLAUDE_5_5 = ("claude-opus-5-5", "claude-sonnet-5-5")
+_CLAUDE_5_5 = (
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
+)
 
 
 @pytest.fixture(autouse=True)
