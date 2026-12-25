@@ -608,3 +608,9 @@ DIVERGENCE 那一列移除 `paths-ignore`；`dependabot.yml` 刪掉 `groups`。
 
 **限制**：本次 commit 推上去時本 fork 的 Actions 仍在停用狀態，不會有任何 CI run；驗證只有本機
 `tools/dev_check.ps1` 與 YAML 解析。
+
+## 2026-12-25：`orjson` 三筆警示延後，CodeQL 升到 4.39.7
+
+- `orjson`（GHSA-x24x-6cph-g679、GHSA-8w9h-qcf8-jg86、GHSA-xx49-6mph-j9xm）：三筆都沒有修正版。本 repo 的程式沒有直接用 `orjson`，它由 `langgraph-api`、`langgraph-sdk`、`langsmith` 帶入。
+- 什麼時候重看：`orjson` 發布修正版時，更新 `uv.lock`。
+- CodeQL action 升到 4.39.7（GHSA-r4rr-x8p7-qv2x）。
