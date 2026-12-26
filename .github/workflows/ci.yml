@@ -92,7 +92,12 @@ jobs:
       - run: uv run make format-check
 
   test-unit:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Set up uv
@@ -103,13 +108,19 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
           python-version: ${{ env.PYTHON_VERSION }}
-      - run: make install-dev
+      - run: uv sync --all-extras
       - run: uv run skillspector --version
-      - run: uv run make test-ci
+      # Same command as `make test-ci`; the Windows runner has no make.
+      - run: uv run pytest -m "not integration and not provider" --cov=src/skillspector --cov-report=term-missing --cov-report=xml tests/
 
   test-opencode:
     name: OpenCode TypeScript Tests
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Set up Node.js

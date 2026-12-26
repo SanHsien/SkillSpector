@@ -622,3 +622,9 @@ DIVERGENCE 那一列移除 `paths-ignore`；`dependabot.yml` 刪掉 `groups`。
 - 更新 `langchain-core`、`langgraph`、`langgraph-sdk`、`langsmith`、`langgraph-cli`、`langgraph-api`。
 - `langgraph-api` 要到 0.20 才改用 `meteorjson`，但 0.20 需要 `mcp` 2.x，本專案限制在 1.x。所以鎖定 0.17.10，並用 `[[tool.uv.dependency-metadata]]` 把它的 `orjson` 換成 `meteorjson[orjson]`。只影響鎖檔，發布出去的套件宣告不變。
 - 什麼時候移除：`mcp` 升到 2.x，或 `langgraph-api` 0.17 之後有不需 `orjson` 的版本。
+
+## 2026-12-26：CI 只在 Windows 跑
+
+維護者只使用 Windows（2026-12-22 決定不維護 macOS 與 Linux）。`test-unit` 與 `test-opencode` 改在 Windows 跑；lint、Docker 冒煙測試留在 Linux（容器本來就是 Linux）。同步上游時不要改回去。
+
+**重審條件**：要在 Linux 或 macOS 上實際使用時。
