@@ -1,10 +1,10 @@
 # 路線圖
 
 > 本 repo 後續工作的單一真相源。做完一項，就在同一個 commit 刪掉那一列；新工作只加在這裡。
-> 現況段的數字是 2026-10-29 依 `main` `b0e7b1c0b572` 查的快照，開工前先重查 GitHub。
+> 現況段的數字是 2026-12-27 依 `main` `dce114ff` 查的快照，開工前先重查 GitHub。
 
 ## 現況
-SkillSpector 是 skill 安裝前的供應鏈掃描器，提供靜態分析與選配 LLM 分析，fork 維持 Windows 驗收與明列的分岔（[AGENTS](AGENTS.md)、[分岔登記](docs/DIVERGENCE.md)）。2026-10-29 `gh` 查詢顯示 CI、CodeQL、Upstream check 最近成功，Dependabot／Code scanning 均為 0。2026-10-30 完成 release 軸審查與 PR／issue 分流（[維護決策](docs/DECISIONS.md)）：查核上游 v2.13.0–v2.13.2 為獨立維護分支未合入 main，主線維持對齊 `upstream/main`；PR #903–#952 共 31 筆、issue #902–#951 共 18 筆已分流。2026-10-31 完成路線圖近期項目：上游 `d7338f58..54921c8c` 的 52 筆 commit 已全數完成逐筆清冊裁決（[維護決策](docs/DECISIONS.md)），因涵蓋 OH1、P2、PE3、MP3、TP4、SC3、AS2、TM1、YARA 等掃描契約變更，裁決全數維持延後採用代碼、待中期下游協調 fingerprint，commit 水位維持 `d7338f58`，`-Quick` 閘門通過，分岔登記 14 筆維持一致。
+SkillSpector 是 skill 安裝前的供應鏈掃描器，提供靜態分析與選配 LLM 分析，fork 維持 Windows 驗收與明列的分岔（[AGENTS](AGENTS.md)、[分岔登記](docs/DIVERGENCE.md)）。2026-12-27：CI 只在 Windows 跑測試，分四片約 9 分鐘；Dependabot／Code scanning 告警均為 0（orjson 以 meteorjson 取代，見 [維護決策](docs/DECISIONS.md)）；修正時限將到時仍多送一次模型請求的錯誤，分岔登記多一筆。上游 commit 水位停在 `d7338f58`（2026-10-24），之後已累積 1920 筆；PR 審到 #952、issue 審到 #951。2026-10-31 對 `d7338f58..54921c8c` 的 52 筆裁決為「延後採用」，因為會改變掃描契約，三個下游要同時重產 fingerprint。上游 2.13.x 是獨立維護分支，未合入上游 main。
 
 ## 近期：可以直接動手
 | 項目 | 為什麼 | 驗收方式 | 建議執行者 | 證據 |
