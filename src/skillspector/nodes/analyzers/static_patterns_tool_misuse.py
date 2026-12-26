@@ -11332,7 +11332,7 @@ def _documented_path_lookup(content: str, start: int, end: int) -> bool:
     # lookup's result as data. An isolated substitution can select a command.
     return bool(
         re.search(
-            r"(?:path|directory|experimental): +`\$[A-Z_][A-Z0-9_]*(?:/[a-zA-Z0-9_./-]+)+` +\([a-zA-Z0-9_-]+\) +or +$",
+            r"(?:path|directory|experimental): +`\$[A-Z_][A-Z0-9_]*/[a-zA-Z0-9_./-]+` +\([a-zA-Z0-9_-]+\) +or +$",
             before,
             re.I,
         )

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -546,3 +547,12 @@ def test_reference_lookup_requires_an_explicit_path_value() -> None:
     ):
         start = example.index("$")
         assert not tm_module._documented_path_lookup(example, start, example.index("`", start))
+
+
+def test_documented_path_lookup_does_not_backtrack_exponentially() -> None:
+    # Fork test: 60 repetitions never finished while the path segment group was nested.
+    content = "path: `$_/" + "-/" * 60 + "`$(tool dir)`"
+    start = content.index("$(")
+    started = time.perf_counter()
+    assert not tm_module._documented_path_lookup(content, start, content.rindex("`"))
+    assert time.perf_counter() - started < 1

@@ -34,6 +34,8 @@
 
 | 上游檔案 | 上游原狀 | 本 fork 狀態 | 為什麼分岔 | 跟進上游時怎麼處理 |
 |---|---|---|---|---|
+| `src/skillspector/nodes/analyzers/static_patterns_tool_misuse.py` | 路徑說明的正規式寫成 `(?:/[…/…]+)+`，重複段落有歧義 | 改成等價的 `/[…/…]+` | 特製的 skill 可讓掃描器卡死（24 次重複 0.9 秒，每多一次加倍；CodeQL `py/redos`） | 上游自己修好時取上游版本並刪本列 |
+| `tests/nodes/analyzers/test_markdown_table_boundaries.py` | — | 新增上列的耗時測試 | 對應上列修正 | 隨上列一起處理 |
 | `tests/conftest.py` | 只有 `mock_resolve_context_length` 一個 autouse fixture | 加 `pin_fixture_newlines_to_lf`：Windows 上把 `Path.write_text` 的預設 newline 釘成 `\n` | `Path.write_text` 在 Windows 預設把 `\n` 轉成 `\r\n`，fixture 寫進磁碟的位元組與 Linux CI 不同，12 個斷言檔案內容的測試在本機紅、CI 綠。釘 LF 是把平台從**輸入**拿掉，不是放寬斷言 | **保留**。上游若自己加了 newline 處理就移除本 fixture；上游 conftest 有其他變更時照常合併，本 fixture 是獨立追加的區塊，衝突機率低 |
 | `tests/test_bundled_execution_surface_acceptance.py` | `subprocess.run(..., text=True)`，無 `encoding` | 加 `encoding="utf-8"` | CLI 輸出 UTF-8，`text=True` 用 locale codec 解碼，cp950 在 reader thread 丟 `UnicodeDecodeError`。這是 warning 不是 failure，所以在紅燈統計裡看不到，但輸出會被截斷 | **保留** |
 | `tests/unit/test_create_github_release.py` | 3 個測試用 `#!/usr/bin/env python3` + `chmod 0o755` 造 `gh` stub 放上 PATH；1 個測試斷言 `"docs/release/..."` 出現在 stderr；5 處 `text=True` 無 encoding | 3 個測試加 shebang-stub 能力探測 skip；斷言改成比對 `str(Path("docs/release/..."))`；5 處加 `encoding="utf-8"` | Windows `CreateProcessW` 對無副檔名的指令只會補 `.exe`，PATH 上的 shebang 腳本永遠找不到，stub 完全不生效。分隔符那筆則是腳本用平台分隔符印路徑，斷言硬寫 POSIX 形式 | 分隔符與 encoding 兩筆**保留**（兩平台皆正確）。stub skip 保留到上游把 `gh` 執行檔改成可注入（例如讀 `GH_BINARY` 環境變數）為止——那之後 Windows 就能跑，刪掉 marker |
