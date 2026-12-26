@@ -9,7 +9,7 @@ SkillSpector 是 skill 安裝前的供應鏈掃描器，提供靜態分析與選
 ## 近期：可以直接動手
 | 項目 | 為什麼 | 驗收方式 | 建議執行者 | 證據 |
 | --- | --- | --- | --- | --- |
-| 三個下游改釘 2.14.0 並重產指紋 | 本 repo 已同步到 2.14.0，下游還釘在 2.12.0 | agent-skills、book-to-skill、agent-marketing-skills 各自更新釘選 SHA 與 baseline，新增的發現逐筆判讀，CI 綠 | 艦隊長 | [決策 2026-12-27](docs/DECISIONS.md) |
+| 靜態規則計時測試在慢機器上偶發逾時 | `test_lazy_gap_rules_finish_crafted_windows_and_keep_findings[harmful_content-P5…]` 2026-12-27 在 `main` 失敗一次、重跑通過；本機量該規則只要 0.046 秒，上限 0.25 秒，根因未確認 | 找出偶發原因並修正，不放寬上限；連續 5 次 CI 不再出現 | 艦隊長 | run 52001854742 第一次執行 |
 
 ## 中期：等條件成立再做
 | 項目 | 觸發條件 | 驗收方式 | 建議執行者 | 證據 |
