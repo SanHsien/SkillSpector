@@ -24,7 +24,8 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from copy import deepcopy
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from html import escape as escape_html
@@ -40,11 +41,19 @@ from rich.text import Text
 from skillspector import __version__ as skillspector_version
 from skillspector.dependency_sources import redact_text
 from skillspector.inference_usage import looks_like_credential, sanitize_inference_usage
+from skillspector.input_origin import input_origin
 from skillspector.inspection_ledger import (
     MAX_FINDING_OUTPUT_RECORDS,
+    RESOURCE_MEASUREMENT_UNITS,
     RULE_SET_SCOPE,
     AnalysisCompleteness,
+    ParserCause,
+    bounded_inspection_notices,
     finalize_ledger,
+    format_recovery_policy_accepted,
+    only_missing_reference_exceptions,
+    resource_measurements,
+    sanitize_parser_diagnostic,
 )
 from skillspector.llm_provenance import sanitize_llm_provenance
 from skillspector.llm_utils import is_llm_available
@@ -52,6 +61,7 @@ from skillspector.logging_config import get_logger
 from skillspector.models import (
     OCCURRENCE_CODE_SNIPPET_KEY,
     OCCURRENCE_FINDING_ID_KEY,
+    OCCURRENCE_FINDING_TEXT_KEY,
     Finding,
 )
 from skillspector.nodes.analyzers import ANALYZER_MODULES
@@ -75,7 +85,9 @@ from skillspector.sarif_models import (
     SarifTool,
     validate_sarif_report,
 )
+from skillspector.scan_policy import has_active_critical
 from skillspector.semantic_runtime import (
+    all_llm_calls_failed_with_structured_output_rejection,
     has_semantic_runtime_event,
     llm_runtime_available,
     semantic_runtime_accounting,
@@ -83,8 +95,13 @@ from skillspector.semantic_runtime import (
     semantic_runtime_ledger_event,
     successful_llm_record,
 )
-from skillspector.state import SkillspectorState, transitive_remaining_seconds
-from skillspector.suppression import Baseline, SuppressedFinding, partition_findings
+from skillspector.state import PreparedReport, SkillspectorState, transitive_remaining_seconds
+from skillspector.suppression import (
+    Baseline,
+    SuppressedFinding,
+    has_exact_source_provenance,
+    partition_findings,
+)
 from skillspector.terminal_text import visible_terminal_text
 
 logger = get_logger(__name__)
@@ -130,6 +147,82 @@ _SANITIZED_FIELDS = (
 )
 
 _REPORT_SAFE_SOURCE_ID_RE = re.compile(r"external/[0-9a-f]{64}\Z")
+
+_PARSER_CAUSE_DESCRIPTIONS = {
+    ParserCause.RESOURCE_LIMIT: "SkillSpector reached a configured inspection limit.",
+    ParserCause.BOUNDARY_UNRESOLVED: (
+        "SkillSpector could not determine this command or code fragment's boundaries."
+    ),
+    ParserCause.MALFORMED_INPUT: (
+        "This code fragment has invalid syntax (its structure is not valid for this language)."
+    ),
+    ParserCause.UNSUPPORTED_SYNTAX: "SkillSpector cannot fully inspect this code pattern yet.",
+    ParserCause.RUNTIME_DEPENDENT: (
+        "Full inspection depends on information available only when this code runs."
+    ),
+}
+
+
+def _resource_measurement_description(
+    row: Mapping[str, object], *, lower_bound: bool = False
+) -> str:
+    measurements = resource_measurements(row)
+    details: list[str] = []
+    for unit in RESOURCE_MEASUREMENT_UNITS:
+        if f"observed_{unit}" in measurements or f"limit_{unit}" in measurements:
+            observed = measurements.get(f"observed_{unit}", "not recorded")
+            limit = measurements.get(f"limit_{unit}", "not recorded")
+            if lower_bound and f"observed_{unit}" in measurements:
+                observed = f"at least {observed}"
+            details.append(f"{unit}: observed {observed}, limit {limit}")
+    return "; ".join(details)
+
+
+def _inspection_exception_message(row: Mapping[str, object]) -> str:
+    """Describe only vetted parser causes and actual resource measurements."""
+    original_message = str(row.get("message", ""))
+    message = ""
+    diagnostic = sanitize_parser_diagnostic(row.get("parser_diagnostic"))
+    details = _resource_measurement_description(row)
+    if details:
+        message += f" Measurements: {details}."
+    elif str(row.get("reason_code", "")).endswith("_limit") and (
+        diagnostic is None
+        or (
+            diagnostic["cause"] is ParserCause.RESOURCE_LIMIT
+            and not resource_measurements(diagnostic)
+        )
+    ):
+        message += " Resource measurements not recorded."
+    if diagnostic is not None:
+        message += f" {_PARSER_CAUSE_DESCRIPTIONS[diagnostic['cause']]}"
+        check = diagnostic["check"].replace("_", " ")
+        scope = diagnostic["unchecked_scope"].replace("_", " ")
+        location = (
+            "reported source range"
+            if diagnostic["location_precision"] == "source_span"
+            else "enclosing expression (exact inner location unavailable)"
+        )
+        message += f" Check: {check}; location: {location}; unchecked scope: {scope}."
+        message += (
+            " Relevant parser input fully checked."
+            if diagnostic["full_input_checked"]
+            else " Relevant parser input not fully checked."
+        )
+        measurements = _resource_measurement_description(
+            diagnostic, lower_bound=diagnostic["observed_is_lower_bound"]
+        )
+        if measurements:
+            message += f" Parser measurements: {measurements}."
+    return original_message if original_message.endswith(message) else original_message + message
+
+
+def _inspection_exception_lines(row: Mapping[str, object]) -> tuple[int | None, int | None]:
+    start, end = row.get("start_line"), row.get("end_line")
+    if type(start) is int and start > 0:
+        return start, end if type(end) is int and end >= start else None
+    diagnostic = sanitize_parser_diagnostic(row.get("parser_diagnostic"))
+    return (diagnostic["start_line"], diagnostic["end_line"]) if diagnostic else (None, None)
 
 
 def _clean_text(value: str | None) -> str | None:
@@ -178,6 +271,9 @@ def _sanitize_finding(finding: Finding) -> Finding:
         report_snippet = occurrence.get(OCCURRENCE_CODE_SNIPPET_KEY)
         if isinstance(report_snippet, str):
             occurrence[OCCURRENCE_CODE_SNIPPET_KEY] = clean(report_snippet)
+        report_finding_text = occurrence.get(OCCURRENCE_FINDING_TEXT_KEY)
+        if isinstance(report_finding_text, str):
+            occurrence[OCCURRENCE_FINDING_TEXT_KEY] = clean(report_finding_text)
         occurrences.append(occurrence)
     return replace(
         finding,
@@ -200,11 +296,16 @@ def _finding_for_occurrence(finding: Finding, occurrence: Mapping[str, object]) 
     snippet = occurrence.get(OCCURRENCE_CODE_SNIPPET_KEY)
     if not isinstance(finding_id, str) or not finding_id:
         finding_id = finding.finding_id
+    finding_text = finding.finding
+    if OCCURRENCE_FINDING_TEXT_KEY in occurrence:
+        text = occurrence.get(OCCURRENCE_FINDING_TEXT_KEY)
+        finding_text = text if isinstance(text, str) else None
     if OCCURRENCE_CODE_SNIPPET_KEY not in occurrence:
-        return replace(finding, finding_id=finding_id)
+        return replace(finding, finding_id=finding_id, finding=finding_text)
     return replace(
         finding,
         finding_id=finding_id,
+        finding=finding_text,
         code_snippet=snippet if isinstance(snippet, str) else None,
         context=None,
     )
@@ -308,10 +409,17 @@ def _expand_occurrences(findings: list[Finding]) -> list[Finding]:
             start_column, end_column = _occurrence_columns(finding, occurrence)
             provenance = _occurrence_provenance(finding, occurrence)
             depth_value = provenance.get("transitive_depth")
+            occurrence_file = str(occurrence.get("file", finding.file))
+            recorded_surface = occurrence.get("surface")
+            occurrence_surface = (
+                str(recorded_surface)
+                if isinstance(recorded_surface, str) and recorded_surface
+                else (finding.surface if occurrence_file == finding.file else None)
+            )
             expanded.append(
                 replace(
                     occurrence_finding,
-                    file=str(occurrence.get("file", finding.file)),
+                    file=occurrence_file,
                     start_line=start_line,
                     end_line=end_line,
                     start_column=start_column,
@@ -329,6 +437,10 @@ def _expand_occurrences(findings: list[Finding]) -> list[Finding]:
                     ),
                     transitive_depth=depth_value if isinstance(depth_value, int) else 0,
                     occurrences=[],
+                    # Prefer the occurrence's own recorded label. An occurrence
+                    # aggregated from another file keeps the surface that file's
+                    # finding carried; ``None`` falls back to a path-only label.
+                    surface=occurrence_surface,
                 )
             )
     return expanded
@@ -399,6 +511,12 @@ def _build_sarif_properties(
     """Project selected finding metadata into a SARIF properties dictionary."""
     occurrence_finding = _finding_for_occurrence(finding, occurrence or {})
     finding_dict = occurrence_finding.to_dict()
+    recorded_surface = (occurrence or {}).get("surface")
+    surface = (
+        str(recorded_surface)
+        if isinstance(recorded_surface, str) and recorded_surface
+        else finding_dict["surface"]
+    )
     metadata: dict[str, object] = {
         "findingId": occurrence_finding.finding_id,
         "severity": finding_dict["severity"],
@@ -415,6 +533,7 @@ def _build_sarif_properties(
         "intent": finding_dict["intent"],
         "tags": finding_dict["tags"],
         "evidence": finding_dict["evidence"],
+        "surface": surface,
     }
     provenance = _occurrence_provenance(finding, occurrence)
     for key, sarif_key in (
@@ -651,10 +770,29 @@ def _compute_risk_score(
 
         score += contribution
 
+    # Corroborate active Docker and workload privileges only within one physical
+    # source. A similarly named artifact in a transitive dependency is independent.
+    docker_scopes = set()
+    workload_scopes = set()
+    for f in sorted_findings:
+        if f.severity != "HIGH" or not f.confidence > 0 or not f.file:
+            continue
+        if (
+            f.transitive_depth or f.source_identity or f.source_digest or f.source_url
+        ) and not has_exact_source_provenance(f):
+            continue
+        scope = (f.file, f.transitive_depth, f.source_identity, f.source_digest, f.source_url)
+        if f.rule_id == "PE5" and f.evidence.get("privileged_docker_host_pid") is True:
+            docker_scopes.add(scope)
+        elif f.rule_id == "TM4" and f.evidence.get("privileged_workload_container") is True:
+            workload_scopes.add(scope)
+
     score_floor = max(
         (_risk_score_floor(f) for f in sorted_findings if max(0.0, min(1.0, f.confidence)) > 0.0),
         default=0,
     )
+    if docker_scopes & workload_scopes:
+        score_floor = max(score_floor, 51)
     if component_metadata and any(
         (
             component.get("excluded_from_analysis") is True
@@ -671,6 +809,8 @@ def _compute_risk_score(
     final_score = min(100, max(score_floor, int(score)))
 
     severity_band, recommendation = risk_severity_and_recommendation(final_score)
+    if has_active_critical(findings):
+        recommendation = "DO_NOT_INSTALL"
     return final_score, severity_band, recommendation
 
 
@@ -681,6 +821,7 @@ def _build_sarif(
     analysis_completeness: Mapping[str, object] | None = None,
     execution_successful: bool = True,
     structured_summaries: list[dict[str, object]] | None = None,
+    origin: dict[str, str] | None = None,
 ) -> dict[str, object]:
     """Build one SARIF invocation with canonical inspection notifications."""
     results: list[SarifResult] = []
@@ -823,20 +964,24 @@ def _build_sarif(
     raw_status = completeness.get("status")
     requested_status = (
         raw_status
-        if isinstance(raw_status, str) and raw_status in {"complete", "partial", "failed"}
+        if isinstance(raw_status, str)
+        and raw_status in {"complete", "complete_with_caveats", "partial", "failed"}
         else None
     )
+    reference_caveat_only = only_missing_reference_exceptions(raw_ledger_exceptions)
     is_complete = (
         completeness.get("is_complete", True) is True
-        and requested_status in {None, "complete"}
+        and requested_status in {None, "complete", "complete_with_caveats"}
         and execution_successful
         and partially_inspected == 0
         and entirely_uninspected == 0
-        and ledger_exception_count == 0
+        and (ledger_exception_count == 0 or reference_caveat_only)
         and limitation_count == 0
     )
     status = (
-        "complete"
+        requested_status
+        if is_complete and requested_status == "complete_with_caveats"
+        else "complete"
         if is_complete
         else "failed"
         if not execution_successful or requested_status == "failed"
@@ -866,6 +1011,9 @@ def _build_sarif(
         "notificationRecordLimit": MAX_FINDING_OUTPUT_RECORDS,
         "notificationsTruncated": False,
     }
+    if completeness.get("warnings"):
+        completeness_projection["acceptedByPolicy"] = format_recovery_policy_accepted(completeness)
+        completeness_projection["assessmentComplete"] = False
 
     if completeness.get("exclude_patterns"):
         completeness_projection["excludePatterns"] = completeness["exclude_patterns"]
@@ -896,13 +1044,13 @@ def _build_sarif(
         exception: Mapping[str, object], level: Literal["error", "warning", "note"]
     ) -> SarifNotification:
         path = str(exception.get("path", ""))
-        start_line = exception.get("start_line")
-        end_line = exception.get("end_line")
+        start_line, end_line = _inspection_exception_lines(exception)
         scope = exception.get("scope")
         locations = None
         # A rule-set row's path is a label, not an artifact; giving it a
         # physical location would attribute it to any real file of that name.
         if path and not scope:
+            source_identity = exception.get("source_identity")
             region = (
                 SarifRegion(
                     startLine=int(start_line),
@@ -914,7 +1062,12 @@ def _build_sarif(
             locations = [
                 SarifLocation(
                     physicalLocation=SarifPhysicalLocation(
-                        artifactLocation=SarifArtifactLocation(uri=quote(path, safe="/!")),
+                        artifactLocation=SarifArtifactLocation(
+                            uri=quote(path, safe="/!"),
+                            properties={"sourceIdentity": source_identity}
+                            if source_identity
+                            else None,
+                        ),
                         region=region,
                     )
                 )
@@ -931,8 +1084,16 @@ def _build_sarif(
         analyzers = exception.get("analyzers")
         if isinstance(analyzers, list):
             properties["analyzers"] = list(analyzers)
+        if exception.get("phase") == "documentation":
+            properties["kind"] = "documentation_pattern_notice"
+        for key, value in resource_measurements(exception).items():
+            prefix, _, unit = key.partition("_")
+            properties[prefix + unit.capitalize()] = value
+        diagnostic = sanitize_parser_diagnostic(exception.get("parser_diagnostic"))
+        if diagnostic is not None:
+            properties["parserDiagnostic"] = dict(diagnostic)
         return SarifNotification(
-            message=SarifMessage(text=str(exception.get("message", "Inspection exception."))),
+            message=SarifMessage(text=_inspection_exception_message(exception)),
             level=level,
             locations=locations,
             properties=properties,
@@ -976,6 +1137,11 @@ def _build_sarif(
                     properties={"kind": "inspection_limitation"},
                 )
             )
+    notices = completeness.get("notices", [])
+    if isinstance(notices, list):
+        for notice in notices:
+            if isinstance(notice, Mapping):
+                append_notification(notification_from_exception(notice, "note"))
     if notifications_truncated:
         completeness_projection["notificationsTruncated"] = True
         sentinel = SarifNotification(
@@ -1015,6 +1181,7 @@ def _build_sarif(
                     results=results,
                     columnKind="unicodeCodePoints",
                     invocations=invocations,
+                    properties={"inputOrigin": origin} if origin is not None else None,
                 )
             ],
         }
@@ -1043,6 +1210,13 @@ def _render_terminal_completeness(
     table.add_column("Value")
     table.add_row("Execution", "successful" if execution_successful else "failed")
     table.add_row("Status", _terminal_text(completeness.get("status", "complete")))
+    if format_recovery_policy_accepted(completeness):
+        table.add_row(
+            "Formatting policy", "Accepted with warning; AI assessment remains incomplete"
+        )
+    dependency_inspection = completeness.get("dependency_inspection")
+    if isinstance(dependency_inspection, dict):
+        table.add_row("Dependency contents", _terminal_text(dependency_inspection.get("status")))
     table.add_row("Coverage", _terminal_text(f"{completeness.get('coverage_percent', 100.0)}%"))
     table.add_row("Fully inspected", _terminal_text(completeness.get("fully_inspected_files", 0)))
     table.add_row(
@@ -1071,19 +1245,20 @@ def _render_terminal_completeness(
                 continue
             # Analyzer status rows name an analyzer rather than a file.
             location = str(row.get("path") or row.get("analyzer_id") or "")
-            start_line = row.get("start_line")
-            end_line = row.get("end_line")
+            start_line, end_line = _inspection_exception_lines(row)
             if isinstance(start_line, int):
                 location += f":{start_line}" + (f"-{end_line}" if end_line else "")
             if row.get("scope") == RULE_SET_SCOPE:
                 # The path of a rule-set row is a label, not an artifact.
                 location = f"rule set {location}"
             reason = str(row.get("reason_code", row.get("status", "status")))
-            message = str(row.get("message", ""))
+            message = _inspection_exception_message(row)
             console.print(_terminal_text(f"  - {reason} {location}: {message}"))
 
     render_rows("Scope exclusions", completeness.get("scope_exclusions"))
     render_rows("Ledger exceptions", completeness.get("ledger_exceptions"))
+    render_rows("Formatting recovery warnings", completeness.get("warnings"))
+    render_rows("Inspection notices", completeness.get("notices"))
     render_rows("Analyzer statuses", completeness.get("analyzer_statuses"))
     limitations = completeness.get("limitations")
     if isinstance(limitations, list) and limitations:
@@ -1109,6 +1284,8 @@ def _format_terminal(
     show_suppressed: bool = False,
     analysis_completeness: Mapping[str, object] | None = None,
     execution_successful: bool = True,
+    scanned_at: datetime | None = None,
+    origin: dict[str, str] | None = None,
 ) -> str:
     """Generate styled Rich output with literal, control-safe dynamic text."""
     suppressed = suppressed or []
@@ -1125,7 +1302,11 @@ def _format_terminal(
     )
     console.print(Text.assemble("\n", ("Skill: ", "bold"), _terminal_text(skill_name)))
     console.print(Text.assemble(("Source: ", "bold"), _terminal_text(source)))
-    console.print(f"[bold]Scanned:[/bold] {datetime.now(UTC).strftime('%Y-%m-%d %H:%M:%S UTC')}")
+    if origin is not None:
+        console.print(Text.assemble(("Input origin: ", "bold"), _terminal_text(origin["source"])))
+        console.print(Text.assemble(("Input type: ", "bold"), _terminal_text(origin["type"])))
+    scanned_at = scanned_at or datetime.now(UTC)
+    console.print(f"[bold]Scanned:[/bold] {scanned_at.strftime('%Y-%m-%d %H:%M:%S UTC')}")
 
     severity_colors = {
         "LOW": "green",
@@ -1318,7 +1499,7 @@ def _llm_degradation_notice(
     failed = attempted - succeeded
     return (
         f"LLM analysis was requested but {failed} of {attempted} LLM call(s) failed - "
-        "results reflect STATIC analysis only for the affected batch(es)."
+        "affected AI assessments are incomplete; completed results are retained."
     )
 
 
@@ -1435,11 +1616,7 @@ def _build_metadata(
             }
         )
         detail = f" Reasons: {'; '.join(reasons)}" if reasons else ""
-        failed = attempted - succeeded
-        meta["llm_error"] = (
-            f"LLM analysis was requested but {failed} of {attempted} LLM call(s) failed; "
-            f"results reflect static analysis only for the affected batch(es).{detail}"
-        )
+        meta["llm_error"] = f"{_llm_degradation_notice(use_llm, llm_call_log)}{detail}"
     elif semantic_runtime_incomplete:
         meta["llm_degraded"] = True
         meta["llm_error"] = (
@@ -1519,6 +1696,10 @@ def _format_json(
     semantic_runtime_incomplete: bool = False,
     runtime_available: bool | None = None,
     provider_availability: tuple[bool, str | None] | None = None,
+    scanned_at: datetime | None = None,
+    prepared_metadata: dict[str, object] | None = None,
+    origin: dict[str, str] | None = None,
+    osv_lookup: dict[str, object] | None = None,
 ) -> str:
     """Generate JSON report string."""
     suppressed = suppressed or []
@@ -1527,7 +1708,8 @@ def _format_json(
         "skill": {
             "name": skill_name,
             "source": skill_path or "",
-            "scanned_at": datetime.now(UTC).isoformat(),
+            "scanned_at": (scanned_at or datetime.now(UTC)).isoformat(),
+            **({"origin": origin} if origin is not None else {}),
         },
         "risk_assessment": {
             "score": risk_score,
@@ -1540,7 +1722,9 @@ def _format_json(
         "issues": [f.to_dict() for f in findings],
         "suppressed_count": len(suppressed),
         "suppressed": [sf.to_dict() for sf in suppressed],
-        "metadata": _build_metadata(
+        "metadata": prepared_metadata
+        if prepared_metadata is not None
+        else _build_metadata(
             has_executable_scripts,
             use_llm,
             llm_call_log,
@@ -1556,7 +1740,20 @@ def _format_json(
         ),
         "execution_successful": execution_successful,
     }
+    if osv_lookup is not None:
+        cast(dict[str, object], data["metadata"])["osv_lookup"] = osv_lookup
     data["analysis_completeness"] = dict(analysis_completeness or {})
+    completeness = analysis_completeness or {}
+    recovery_warnings = completeness.get("warnings")
+    if isinstance(recovery_warnings, list) and recovery_warnings:
+        metadata = cast(dict[str, object], data["metadata"])
+        metadata["llm_assessment_complete"] = False
+        metadata["llm_recovery_policy_accepted"] = format_recovery_policy_accepted(completeness)
+        if any(
+            isinstance(warning, Mapping) and warning.get("phase") == "meta"
+            for warning in recovery_warnings
+        ):
+            metadata["meta_analysis_applied"] = False
     return json.dumps(data, indent=2)
 
 
@@ -1593,6 +1790,15 @@ def _render_markdown_completeness(
     lines.append("|--------|-------|")
     lines.append(f"| Execution | {'successful' if execution_successful else 'failed'} |")
     lines.append(f"| Status | {_markdown_cell(completeness.get('status', 'complete'))} |")
+    if format_recovery_policy_accepted(completeness):
+        lines.append(
+            "| Formatting policy | Accepted with warning; AI assessment remains incomplete |"
+        )
+    dependency_inspection = completeness.get("dependency_inspection")
+    if isinstance(dependency_inspection, dict):
+        lines.append(
+            f"| Dependency contents | {_markdown_cell(dependency_inspection.get('status'))} |"
+        )
     lines.append(f"| Coverage | {_markdown_cell(completeness.get('coverage_percent', 100.0))}% |")
     lines.append(
         f"| Fully inspected | {_markdown_cell(completeness.get('fully_inspected_files', 0))} |"
@@ -1624,8 +1830,7 @@ def _render_markdown_completeness(
                 continue
             # Analyzer status rows name an analyzer rather than a file.
             location = str(row.get("path") or row.get("analyzer_id") or "")
-            start_line = row.get("start_line")
-            end_line = row.get("end_line")
+            start_line, end_line = _inspection_exception_lines(row)
             if isinstance(start_line, int):
                 location += f":{start_line}" + (f"-{end_line}" if end_line else "")
             reason = row.get("reason_code", row.get("status", "status"))
@@ -1635,12 +1840,14 @@ def _render_markdown_completeness(
                 location_cell = f"rule set {location_cell}"
             lines.append(
                 f"| {_markdown_cell(reason)} | {location_cell} | "
-                f"{_markdown_cell(row.get('message', ''))} |"
+                f"{_markdown_cell(_inspection_exception_message(row))} |"
             )
         lines.append("")
 
     render_rows("Scope Exclusions", completeness.get("scope_exclusions"))
     render_rows("Ledger Exceptions", completeness.get("ledger_exceptions"))
+    render_rows("Formatting Recovery Warnings", completeness.get("warnings"))
+    render_rows("Inspection Notices", completeness.get("notices"))
     render_rows("Analyzer Statuses", completeness.get("analyzer_statuses"))
     limitations = completeness.get("limitations")
     if isinstance(limitations, list) and limitations:
@@ -1667,6 +1874,8 @@ def _format_markdown(
     show_suppressed: bool = False,
     analysis_completeness: Mapping[str, object] | None = None,
     execution_successful: bool = True,
+    scanned_at: datetime | None = None,
+    origin: dict[str, str] | None = None,
 ) -> str:
     """Generate Markdown report string."""
     suppressed = suppressed or []
@@ -1677,7 +1886,11 @@ def _format_markdown(
     lines.append("# SkillSpector Security Report\n")
     lines.append(f"**Skill:** {_markdown_cell(skill_name)}  ")
     lines.append(f"**Source:** {_markdown_code(source)}  ")
-    lines.append(f"**Scanned:** {datetime.now(UTC).strftime('%Y-%m-%d %H:%M:%S UTC')}  ")
+    if origin is not None:
+        lines.append(f"**Input origin:** {_markdown_code(origin['source'])}  ")
+        lines.append(f"**Input type:** {_markdown_cell(origin['type'])}  ")
+    scanned_at = scanned_at or datetime.now(UTC)
+    lines.append(f"**Scanned:** {scanned_at.strftime('%Y-%m-%d %H:%M:%S UTC')}  ")
     lines.append("")
 
     effective_degraded_notice = degraded_notice or _llm_degradation_notice(
@@ -1783,11 +1996,10 @@ def _format_markdown(
     return "\n".join(lines)
 
 
-def report(state: SkillspectorState) -> dict[str, object]:
-    """Render canonical findings and the exceptional ledger projection.
+def prepare_report(state: SkillspectorState) -> PreparedReport:
+    """Finalize report semantics once, independently of the selected format.
 
-    Finalization owns completeness derivation. The report node only selects the
-    validated finding IDs, applies baseline suppression, and renders all surfaces.
+    No renderer receives workflow state, a baseline, or a live provider context.
     """
     clear_python_ast_cache(state.get("python_ast_cache_key"))
     raw_findings = state.get("findings")
@@ -1827,6 +2039,11 @@ def report(state: SkillspectorState) -> dict[str, object]:
     analysis_completeness: Mapping[str, object] = (
         supplied_completeness if isinstance(supplied_completeness, Mapping) else empty_completeness
     )
+    if "notices" in analysis_completeness:
+        analysis_completeness = {
+            **analysis_completeness,
+            "notices": bounded_inspection_notices(analysis_completeness["notices"]),
+        }
     execution_successful = bool(
         state.get("execution_successful", analysis_completeness.get("execution_successful", True))
     )
@@ -1835,7 +2052,15 @@ def report(state: SkillspectorState) -> dict[str, object]:
     has_executable_scripts = state.get("has_executable_scripts", False)
     manifest = state.get("manifest") or {}
     skill_path = state.get("skill_path")
-    output_format = state.get("output_format") or "sarif"
+    raw_origin = state.get("input_origin")
+    origin = None
+    if (
+        isinstance(raw_origin, dict)
+        and isinstance(raw_origin.get("source"), str)
+        and isinstance(raw_origin.get("type"), str)
+        and raw_origin.get("type") in {"directory", "file", "zip", "git", "url"}
+    ):
+        origin = input_origin(raw_origin["source"], raw_origin["type"])
     llm_requested, use_llm = semantic_runtime_intent(state)
     raw_llm_call_log = state.get("llm_call_log")
     llm_call_log: list[Mapping[str, object]] = (
@@ -1883,8 +2108,21 @@ def report(state: SkillspectorState) -> dict[str, object]:
         if transitive_limitation not in limitations:
             limitations.append(transitive_limitation)
         analysis_completeness["limitations"] = limitations
+        if analysis_completeness.get("policy_accepted") is True:
+            analysis_completeness["policy_accepted"] = False
+            raw_warnings = analysis_completeness.get("warnings")
+            if isinstance(raw_warnings, list):
+                analysis_completeness["warnings"] = [
+                    {**warning, "accepted_by_policy": False}
+                    if isinstance(warning, Mapping)
+                    else warning
+                    for warning in raw_warnings
+                ]
         analysis_completeness["is_complete"] = False
-        if analysis_completeness.get("status", "complete") == "complete":
+        if analysis_completeness.get("status", "complete") in {
+            "complete",
+            "complete_with_caveats",
+        }:
             analysis_completeness["status"] = "partial"
     _attempted, _succeeded, degraded = _llm_runtime_status(llm_requested, llm_call_log)
     remaining = transitive_remaining_seconds(state)
@@ -1903,6 +2141,21 @@ def report(state: SkillspectorState) -> dict[str, object]:
     else:
         provider_available, provider_error = is_llm_available(
             timeout=remaining if remaining is not None else 120
+        )
+    if (
+        llm_requested
+        and provider_available
+        and all_llm_calls_failed_with_structured_output_rejection(llm_call_log)
+    ):
+        # Preflight only proves credentials resolve and the model constructs.
+        # When every recorded call failed because the gateway rejects
+        # structured output, the provider was never usable for this scan:
+        # report it unavailable instead of a clean-looking llm_available.
+        provider_available = False
+        provider_error = (
+            "Configured provider rejected structured output (response_format "
+            "unsupported; tool-calling fallback also rejected); no LLM "
+            "assessment ran."
         )
     runtime_available = llm_runtime_available(
         preflight_available=provider_available,
@@ -1937,18 +2190,24 @@ def report(state: SkillspectorState) -> dict[str, object]:
             "LLM analysis was requested but semantic runtime telemetry was incomplete; "
             "results may reflect static analysis only."
         )
+    if format_recovery_policy_accepted(analysis_completeness):
+        degraded_notice = (
+            "The full AI assessment could not be verified after formatting recovery. "
+            "The scan is accepted with a warning by policy; known findings remain."
+        )
     if unavailable_before_execution:
         logger.warning(
             "LLM stage unavailable during preflight; report reflects static analysis only"
         )
-    elif semantic_runtime_incomplete:
+    elif runtime_event is not None:
         logger.warning(
             "LLM stage degraded: semantic runtime telemetry was incomplete; "
             "report may reflect static analysis only"
         )
     elif degraded:
         logger.warning(
-            "LLM stage degraded: %d/%d LLM call(s) failed; report reflects static analysis only",
+            "LLM stage degraded: %d/%d LLM call(s) failed; "
+            "affected AI assessments are incomplete; completed results are retained",
             _attempted - _succeeded,
             _attempted,
         )
@@ -1961,6 +2220,11 @@ def report(state: SkillspectorState) -> dict[str, object]:
         file_cache=file_cache,
         scanner_version=skillspector_version,
     )
+    # Match exact suppressions against the original evidence before applying the
+    # established LOW default to legacy findings used in reports and installation gates.
+    for index, finding in enumerate(active_findings):
+        if not finding.severity:
+            active_findings[index] = replace(finding, severity="LOW")
     risk_score, risk_severity, risk_recommendation = _compute_risk_score(
         active_findings, has_executable_scripts, component_metadata
     )
@@ -2000,6 +2264,19 @@ def report(state: SkillspectorState) -> dict[str, object]:
     ) and risk_recommendation == "SAFE":
         risk_recommendation = "CAUTION"
 
+    raw_exceptions = analysis_completeness.get("ledger_exceptions")
+    if isinstance(raw_exceptions, list):
+        analysis_completeness = {
+            **analysis_completeness,
+            "ledger_exceptions": [
+                {**row, "message": _inspection_exception_message(row)}
+                if isinstance(row, Mapping)
+                and sanitize_parser_diagnostic(row.get("parser_diagnostic")) is not None
+                else row
+                for row in raw_exceptions
+            ],
+        }
+
     sarif_report = _build_sarif(
         reported_findings,
         suppressed,
@@ -2007,99 +2284,137 @@ def report(state: SkillspectorState) -> dict[str, object]:
         analysis_completeness=analysis_completeness,
         execution_successful=execution_successful,
         structured_summaries=structured_summaries,
+        origin=origin,
     )
-    if output_format == "terminal":
-        report_body = _format_terminal(
-            display_findings,
-            component_metadata,
-            manifest,
-            skill_path,
-            risk_score,
-            risk_severity,
-            risk_recommendation,
-            has_executable_scripts,
-            use_llm=llm_requested,
-            llm_call_log=llm_call_log,
-            degraded_notice=degraded_notice,
-            suppressed=suppressed,
-            structured_summaries=structured_summaries,
-            show_suppressed=show_suppressed,
-            analysis_completeness=analysis_completeness,
-            execution_successful=execution_successful,
-        )
-    elif output_format == "json":
-        report_body = _format_json(
-            display_findings,
-            component_metadata,
-            manifest,
-            skill_path,
-            risk_score,
-            risk_severity,
-            risk_recommendation,
-            has_executable_scripts,
-            use_llm=llm_requested,
-            llm_call_log=llm_call_log,
-            inference_usage=inference_usage,
-            llm_provenance=llm_provenance,
-            analysis_completeness=analysis_completeness,
-            suppressed=suppressed,
-            execution_successful=execution_successful,
-            transitive_targets_scanned=(
-                int(transitive_targets_scanned)
-                if isinstance(transitive_targets_scanned, int)
-                else None
-            ),
-            transitive_bytes_scanned=(
-                int(transitive_bytes_scanned) if isinstance(transitive_bytes_scanned, int) else None
-            ),
-            transitive_truncation_reasons=transitive_truncation_reasons,
-            structured_summaries=structured_summaries,
-            llm_execution_enabled=use_llm,
-            semantic_runtime_incomplete=semantic_runtime_incomplete,
-            runtime_available=runtime_available,
-            provider_availability=(provider_available, provider_error),
-        )
-    elif output_format == "markdown":
-        report_body = _format_markdown(
-            display_findings,
-            component_metadata,
-            manifest,
-            skill_path,
-            risk_score,
-            risk_severity,
-            risk_recommendation,
-            has_executable_scripts,
-            use_llm=llm_requested,
-            llm_call_log=llm_call_log,
-            degraded_notice=degraded_notice,
-            suppressed=suppressed,
-            structured_summaries=structured_summaries,
-            show_suppressed=show_suppressed,
-            analysis_completeness=analysis_completeness,
-            execution_successful=execution_successful,
-        )
-    else:
-        report_body = json.dumps(sarif_report, indent=2)
-
-    logger.debug(
-        "Report generated: format=%s, findings_count=%d, suppressed_count=%d",
-        output_format,
-        len(active_findings),
-        len(suppressed),
+    metadata = _build_metadata(
+        has_executable_scripts,
+        llm_requested,
+        llm_call_log,
+        inference_usage,
+        llm_provenance,
+        transitive_targets_scanned,
+        transitive_bytes_scanned,
+        transitive_truncation_reasons,
+        use_llm,
+        semantic_runtime_incomplete,
+        runtime_available,
+        (provider_available, provider_error),
     )
-    return {
-        "sarif_report": sarif_report,
+    if state.get("osv_lookup") is not None:
+        metadata["osv_lookup"] = state["osv_lookup"]
+    # Only presentation data crosses this boundary. JSON bytes make nested
+    # findings, evidence, metadata and coverage immutable too; no pickle or
+    # executable deserialization is used. Each format receives fresh objects.
+    snapshot = {
+        "scanned_at": datetime.now(UTC).isoformat(),
+        "display_findings": [asdict(finding) for finding in display_findings],
+        "filtered_findings": [asdict(finding) for finding in reported_findings],
+        "active_findings": [asdict(finding) for finding in active_findings],
+        "suppressed_findings": [asdict(finding) for finding in suppressed],
+        "component_metadata": [
+            {key: value for key, value in component.items() if key in _json_component(component)}
+            for component in component_metadata
+        ],
+        # Arbitrary frontmatter and internal component/telemetry extensions
+        # are not presentation inputs (and need not be JSON serializable).
+        "manifest": {"name": manifest.get("name")},
+        "skill_path": skill_path,
+        "origin": origin,
         "risk_score": risk_score,
         "risk_severity": risk_severity,
         "risk_recommendation": risk_recommendation,
-        "report_body": report_body,
-        "filtered_findings": reported_findings,
-        "suppressed_findings": suppressed,
-        "active_findings": active_findings,
-        "execution_successful": execution_successful,
+        "has_executable_scripts": has_executable_scripts,
+        "llm_requested": llm_requested,
+        "degraded_notice": degraded_notice,
+        "structured_summaries": structured_summaries,
+        "show_suppressed": show_suppressed,
         "analysis_completeness": dict(analysis_completeness),
+        "execution_successful": execution_successful,
+        "metadata": metadata,
+        "sarif_report": sarif_report,
         "transitive_targets_scanned": transitive_targets_scanned,
         "transitive_bytes_scanned": transitive_bytes_scanned,
         "transitive_truncated": bool(transitive_truncation_reasons),
         "transitive_truncation_reasons": transitive_truncation_reasons,
     }
+    return PreparedReport(json.dumps(snapshot).encode("utf-8"))
+
+
+def render_report(prepared: PreparedReport, output_format: str) -> dict[str, object]:
+    """Format isolated finalized data without reassessing the completed scan."""
+    data = json.loads(prepared.payload)
+    findings = [Finding(**row) for row in data["display_findings"]]
+    suppressed = [
+        SuppressedFinding(Finding(**row["finding"]), row["reason"])
+        for row in data["suppressed_findings"]
+    ]
+    common = {
+        "findings": findings,
+        "component_metadata": data["component_metadata"],
+        "manifest": data["manifest"],
+        "skill_path": data["skill_path"],
+        "origin": data["origin"],
+        "risk_score": data["risk_score"],
+        "risk_severity": data["risk_severity"],
+        "risk_recommendation": data["risk_recommendation"],
+        "has_executable_scripts": data["has_executable_scripts"],
+        "use_llm": data["llm_requested"],
+        "suppressed": suppressed,
+        "structured_summaries": data["structured_summaries"],
+        "analysis_completeness": data["analysis_completeness"],
+        "execution_successful": data["execution_successful"],
+        "scanned_at": datetime.fromisoformat(data["scanned_at"]),
+    }
+    # Formatting helpers receive disposable copies, never the objects used for
+    # the returned canonical projection (or the immutable source snapshot).
+    common = deepcopy(common)
+    if output_format == "terminal":
+        report_body = _format_terminal(
+            **common,
+            degraded_notice=data["degraded_notice"],
+            show_suppressed=data["show_suppressed"],
+        )
+    elif output_format == "json":
+        report_body = _format_json(**common, prepared_metadata=deepcopy(data["metadata"]))
+    elif output_format == "markdown":
+        report_body = _format_markdown(
+            **common,
+            degraded_notice=data["degraded_notice"],
+            show_suppressed=data["show_suppressed"],
+        )
+    else:
+        report_body = json.dumps(data["sarif_report"], indent=2)
+
+    logger.debug(
+        "Report generated: format=%s, findings_count=%d, suppressed_count=%d",
+        output_format,
+        len(data["active_findings"]),
+        len(suppressed),
+    )
+    return {
+        "prepared_report": prepared,
+        "sarif_report": data["sarif_report"],
+        "risk_score": data["risk_score"],
+        "risk_severity": data["risk_severity"],
+        "risk_recommendation": data["risk_recommendation"],
+        "report_body": report_body,
+        "filtered_findings": [Finding(**row) for row in data["filtered_findings"]],
+        "suppressed_findings": suppressed,
+        "active_findings": [Finding(**row) for row in data["active_findings"]],
+        "execution_successful": data["execution_successful"],
+        "analysis_completeness": data["analysis_completeness"],
+        "transitive_targets_scanned": data["transitive_targets_scanned"],
+        "transitive_bytes_scanned": data["transitive_bytes_scanned"],
+        "transitive_truncated": data["transitive_truncated"],
+        "transitive_truncation_reasons": data["transitive_truncation_reasons"],
+    }
+
+
+def report(state: SkillspectorState) -> dict[str, object]:
+    """Workflow node: assess once, then render the requested primary format.
+
+    Deliberately prepare afresh here: transitive merging creates a new completed
+    scan, even when the root graph already produced a report snapshot. Additional
+    formats must call render_report, not this workflow node.
+    """
+    return render_report(prepare_report(state), state.get("output_format") or "sarif")

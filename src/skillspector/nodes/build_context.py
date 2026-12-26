@@ -71,13 +71,15 @@ from skillspector.inspection_ledger import (
 from skillspector.llm_provenance import capture_llm_provenance, capture_static_llm_provenance
 from skillspector.logging_config import get_logger
 from skillspector.nested_artifacts import (
+    PYTHON_ZIPAPP_SUFFIXES,
     expected_container_type,
     has_binary_executable_magic,
     inspect_nested_artifacts,
+    is_archive_content,
     is_executable_content,
-    is_zip_content,
 )
 from skillspector.oms import project_oms_content
+from skillspector.providers import prepare_chat_model_imports
 from skillspector.python_ast import (
     PythonSourceClassification,
     classify_python_source,
@@ -94,6 +96,7 @@ from skillspector.references import (
     resolve_bundle_references_with_metadata,
 )
 from skillspector.state import (
+    ManifestVersionSource,
     SkillspectorState,
     ensure_workflow_resource_budget,
     transitive_note_truncation,
@@ -126,7 +129,7 @@ MAX_MANIFEST_YAML_DEPTH = 64
 MAX_MANIFEST_PARSE_SECONDS = 1.0
 MAX_MANIFEST_OUTPUT_RECORDS = 1_024
 MAX_MANIFEST_OUTPUT_CHARACTERS = 256 * 1024
-_EXECUTABLE_PROBE_BYTES = 8
+_EXECUTABLE_PROBE_BYTES = 1024
 
 
 def _is_allowed_inactive_git_hook_template(path: str, probe: bytes) -> bool:
@@ -148,6 +151,7 @@ def _is_allowed_inactive_git_hook_template(path: str, probe: bytes) -> bool:
 # File type by extension
 _FILE_TYPES: dict[str, str] = {
     ".md": "markdown",
+    ".mdc": "markdown",
     ".markdown": "markdown",
     ".py": "python",
     ".pyw": "python",
@@ -160,6 +164,8 @@ _FILE_TYPES: dict[str, str] = {
     ".toml": "toml",
     ".txt": "text",
     ".js": "javascript",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
     ".ts": "typescript",
     ".rb": "ruby",
     ".go": "go",
@@ -1107,6 +1113,15 @@ def _mark_unanalyzed_executables(
 
         raw = raw_file_cache.get(path)
         disposition = artifact["disposition"]
+        if (
+            disposition is ArtifactDisposition.ANALYZED
+            and component.get("type") == "zip"
+            and raw is not None
+            and f"{path}!/__main__.py" in artifact.get("inspected_members", ())
+            and (raw.startswith(b"#!") or Path(path).suffix.lower() in PYTHON_ZIPAPP_SUFFIXES)
+        ):
+            # The executable wrapper has coverage through its inspected Python entry point.
+            continue
         content_kind = artifact["content_kind"]
         incomplete_bytes = raw is None or (
             disposition is ArtifactDisposition.PARTIAL
@@ -1273,7 +1288,7 @@ def _inspect_excluded_artifacts(
     """Inventory excluded files and fail closed on statically executable content.
 
     Ordinary excluded files require only the longest executable/archive magic prefix.
-    ZIP-family outers are read once into a private bounded cache for local nested
+    Supported archives are read once into a private bounded cache for local nested
     inspection. Excluded bytes are never added to provider-visible caches, and every
     byte is charged to both the bundle-local and graph-wide input budgets.
     """
@@ -1515,7 +1530,7 @@ def _inspect_excluded_artifacts(
                         file_stat.st_mode,
                         complete_content=len(probe) == size_bytes,
                     )
-                archive_candidate = is_zip_content(probe)
+                archive_candidate = is_archive_content(probe)
                 expected_archive = expected_container_type(path) is not None
                 if expected_archive and not archive_candidate:
                     record_partial(
@@ -2204,6 +2219,8 @@ class _BoundedManifestLoader(yaml.SafeLoader):
         )
         self._manifest_nodes = 0
         self._manifest_depth = 0
+        self._version_key_event: yaml.NodeEvent | None = None
+        self.version_marks: tuple[yaml.NodeEvent, yaml.Mark, yaml.Mark] | None = None
 
     def flatten_mapping(self, node: yaml.MappingNode) -> None:
         """Reject YAML merge keys before SafeConstructor can amplify aliases."""
@@ -2224,7 +2241,26 @@ class _BoundedManifestLoader(yaml.SafeLoader):
             self._manifest_depth -= 1
             raise _ManifestLimitError("depth", self._manifest_depth + 1)
         try:
-            return super().compose_node(parent, index)
+            # Inspect the top-level mapping's events so aliases retain the
+            # use site's coordinates, even when they reuse an anchored node.
+            event = (
+                self.peek_event()
+                if self._manifest_depth == 2 and isinstance(parent, yaml.MappingNode)
+                else None
+            )
+            node = super().compose_node(parent, index)
+            key = node if index is None else index
+            if (
+                isinstance(event, yaml.NodeEvent)
+                and isinstance(key, yaml.ScalarNode)
+                and key.tag in ("tag:yaml.org,2002:str", "tag:yaml.org,2002:value")
+                and key.value == "version"
+            ):
+                if index is None:
+                    self._version_key_event = event
+                elif self._version_key_event is not None:
+                    self.version_marks = (self._version_key_event, event.start_mark, event.end_mark)
+            return node
         finally:
             self._manifest_depth -= 1
 
@@ -2447,8 +2483,9 @@ def _project_manifest(
     if version is not None:
         manifest["version"] = _scalar_text(version)
 
-    manifest["triggers"] = _string_list(data.get("triggers", []))
-    manifest["permissions"] = _string_list(data.get("permissions", []))
+    for key in ("triggers", "permissions"):
+        if data.get(key) is not None:
+            manifest[key] = _string_list(data[key])
     # `allowed-tools` (Agent Skills standard) — accept list, comma string, or space-separated string.
     # Separators inside a `Tool(specifier)` scope belong to the scope, so
     # `Bash(git status:*) Read` stays two grants.
@@ -2492,12 +2529,13 @@ def _parse_manifest(
     ledger_events: list[InspectionLedgerEvent] | None = None,
     clock: Callable[[], float] = monotonic,
     deadline: float | None = None,
-) -> dict[str, object]:
-    """Parse SKILL.md or skill.md YAML frontmatter into a manifest dict.
+) -> tuple[dict[str, object], ManifestVersionSource | None, str | None]:
+    """Parse bounded SKILL.md or skill.md frontmatter and retain the version source.
 
     Returns dict with name, description, version, triggers (list), permissions
-    (list), allowed-tools (list), parameters (list). Returns {} if no file or
-    parse fails.
+    (list), allowed-tools (list), parameters (list), along with the optional
+    version source and selected path. Unspecified triggers and permissions are omitted.
+    Returns an empty manifest if no file or parse fails.
     Parsing is restricted to a bounded byte prefix, including for direct helper
     callers that do not provide the bundle's already-bounded raw cache.
     """
@@ -2538,10 +2576,10 @@ def _parse_manifest(
                 observed=exc.observed,
                 runtime_limit=runtime_limit,
             )
-            return {}
+            return {}, None, None
         except (OSError, _FileOpenError, _UnsafeFileError):
             logger.debug("Could not read manifest file: %s", name)
-            return {}
+            return {}, None, None
         truncated = len(observed) > MAX_MANIFEST_FRONTMATTER_BYTES
         try:
             _check_runtime()
@@ -2555,7 +2593,7 @@ def _parse_manifest(
                 observed=exc.observed,
                 runtime_limit=runtime_limit,
             )
-            return {}
+            return {}, None, None
         while content.startswith("\ufeff"):
             # decode_text() decodes with plain "utf-8", which never strips a
             # leading byte-order mark (only "utf-8-sig" does), so a BOM-prefixed
@@ -2566,7 +2604,7 @@ def _parse_manifest(
             # in file bodies.
             content = content[1:]
         if not content.startswith("---"):
-            return {}
+            return {}, None, None
         end_match = re.search(r"\n---\s*\n", content[3:])
         try:
             _check_runtime()
@@ -2578,7 +2616,7 @@ def _parse_manifest(
                 observed=exc.observed,
                 runtime_limit=runtime_limit,
             )
-            return {}
+            return {}, None, None
         if not end_match:
             if truncated:
                 _record_manifest_limit(
@@ -2589,9 +2627,10 @@ def _parse_manifest(
                 )
             else:
                 _record_manifest_parse_error(ledger_events, path=name)
-            return {}
+            return {}, None, None
         frontmatter = content[3 : end_match.start() + 3]
         loader: _BoundedManifestLoader | None = None
+        version_marks: tuple[yaml.NodeEvent, yaml.Mark, yaml.Mark] | None = None
         try:
             _check_runtime()
             loader = _BoundedManifestLoader(
@@ -2602,6 +2641,7 @@ def _parse_manifest(
             )
             try:
                 data = loader.get_single_data()
+                version_marks = loader.version_marks
             except (ValueError, OverflowError, KeyError, AttributeError, IndexError) as exc:
                 # SafeLoader's bounded scalar constructors may still reject a
                 # syntactically valid scalar during conversion (for example,
@@ -2614,7 +2654,7 @@ def _parse_manifest(
                     path=name,
                     error_class=type(exc).__name__,
                 )
-                return {}
+                return {}, None, None
             _validate_manifest_graph(
                 data,
                 started_at=started_at,
@@ -2629,7 +2669,7 @@ def _parse_manifest(
                 observed=exc.observed,
                 runtime_limit=runtime_limit,
             )
-            return {}
+            return {}, None, None
         except (yaml.YAMLError, RecursionError) as exc:
             logger.debug("Manifest parse failed for %s", name)
             _record_manifest_parse_error(
@@ -2637,15 +2677,15 @@ def _parse_manifest(
                 path=name,
                 error_class=type(exc).__name__,
             )
-            return {}
+            return {}, None, None
         finally:
             if loader is not None:
                 loader.dispose()
         if not isinstance(data, dict):
             _record_manifest_parse_error(ledger_events, path=name)
-            return {}
+            return {}, None, None
         try:
-            return _project_manifest(
+            manifest = _project_manifest(
                 data,
                 started_at=started_at,
                 deadline=effective_deadline,
@@ -2659,15 +2699,40 @@ def _parse_manifest(
                 observed=exc.observed,
                 runtime_limit=runtime_limit,
             )
-            return {}
+            return {}, None, None
         except _ManifestSchemaError as exc:
             _record_manifest_parse_error(
                 ledger_events,
                 path=name,
                 error_class=type(exc).__name__,
             )
-            return {}
-    return {}
+            return {}, None, None
+        version = manifest.get("version")
+        if version_marks is None or not isinstance(version, str):
+            return manifest, None, name
+        key_event, value_start, value_end = version_marks
+        key_mark = key_event.start_mark
+        snippet = None
+        if (
+            isinstance(key_event, yaml.ScalarEvent)
+            and key_event.anchor is None
+            and (
+                key_event.tag is None
+                or frontmatter.startswith(f"!<{key_event.tag}>", key_mark.index)
+            )
+            and key_mark.line == value_end.line
+            and value_end.index - key_mark.index <= 200
+        ):
+            # Keep a literal source spelling when it exposes the same text as
+            # the parsed version. Use the parsed preview for encoded scalars
+            # and user-defined names in YAML anchors, aliases or tag handles.
+            raw_value = frontmatter[value_start.index : value_end.index]
+            if raw_value in (version, f"'{version}'", f'"{version}"'):
+                snippet = frontmatter[key_mark.index : value_end.index]
+        # The YAML input starts after the opening hyphens and retains the
+        # opening line break. Its line numbers need only a 1-based offset.
+        return manifest, {"path": name, "line": key_mark.line + 1, "snippet": snippet}, name
+    return {}, None, None
 
 
 def _decodes_as_declared_python(
@@ -2696,7 +2761,7 @@ def _unsupported_primary_bytes(
 ) -> bool:
     """Recognize opaque primary content without opening or expanding containers.
 
-    ZIPs are handled separately by bounded nested inspection. Other archive
+    Supported archives are handled separately by bounded nested inspection. Other archive
     headers and UTF-16/32 instructions must not count as decoded source text,
     even when their bytes happen to be valid UTF-8 (for example an ASCII TAR).
     Python source is decoded by its PEP 263 declaration rather than as UTF-8,
@@ -2967,6 +3032,11 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
                     skill_dir,
                     source_path=primary_path,
                     source_text=primary_text,
+                    metadata_root=(
+                        Path(str(state["primary_file_parent_path"]))
+                        if state.get("primary_file_parent_path")
+                        else None
+                    ),
                     known_paths=sorted(
                         dict.fromkeys(
                             [*inventoried_components, *excluded_artifacts, *user_excluded]
@@ -3064,11 +3134,13 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
                 reason=(
                     LedgerReason.REFERENCE_MISSING
                     if reference["status"] == "missing"
+                    else LedgerReason.REFERENCED_UNINSPECTED
+                    if reference["status"] == "uninspected"
                     else LedgerReason.REFERENCE_UNRESOLVED
                 ),
             )
             for reference in references
-            if reference["status"] in {"missing", "ambiguous"}
+            if reference["status"] in {"missing", "ambiguous", "uninspected"}
         )
 
     referenced_paths = frozenset(
@@ -3424,6 +3496,12 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
         override = nested.inventory_overrides.get(artifact["path"])
         if override is not None and artifact["disposition"] != ArtifactDisposition.FAILED:
             artifact["disposition"], artifact["reason"] = override
+        if artifact["path"] in nested.inspected_containers:
+            artifact["inspected_members"] = nested.inspected_containers[artifact["path"]]
+            if artifact["disposition"] is ArtifactDisposition.OUT_OF_SCOPE and not artifact.get(
+                "reason"
+            ):
+                artifact["disposition"] = ArtifactDisposition.ANALYZED
     inventory_by_path = {item["path"]: item for item in artifact_inventory}
 
     recognized_containers = frozenset(nested.outer_metadata)
@@ -3438,7 +3516,7 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
             "SKILL.md",
             "skill.md",
         }
-        if not required or path in nested.recognized_zip_paths:
+        if not required or path in nested.recognized_container_paths:
             continue
         data = raw_file_cache.get(path)
         if data is None or not _unsupported_primary_bytes(
@@ -3520,7 +3598,15 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
         content = local_file_cache.get(path)
         raw_content = raw_file_cache.get(path)
         source_classification = source_classifications.get(path)
-        if source_classification is None:
+        if (
+            path in nested.recognized_zip_paths
+            and raw_content is not None
+            and raw_content.startswith(b"#!")
+        ):
+            # The shebang launches the ZIP; the wrapper bytes are not Python source.
+            source_classification = PythonSourceClassification.NON_PYTHON
+            source_classifications[path] = source_classification
+        elif source_classification is None:
             source_classification = classify_python_source(
                 path,
                 raw_content if raw_content is not None else content,
@@ -3661,11 +3747,25 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
         ):
             continue
         _, projection_truncated = binary_instruction_view(local_file_cache.get(path, ""))
-        partial = bool(artifact.get("referenced"))
-        reason = LedgerReason.SIZE_LIMIT if projection_truncated else LedgerReason.OPAQUE_CONTENT
-        if artifact["disposition"] == ArtifactDisposition.ANALYZED:
+        reason: LedgerReason | None = None
+        if artifact.get("referenced"):
+            reason = (
+                LedgerReason.SIZE_LIMIT if projection_truncated else LedgerReason.OPAQUE_CONTENT
+            )
+        # Office printer settings are classified as opaque binary before their
+        # readable text is recognized, so they arrive out of scope without a reason.
+        if artifact["disposition"] == ArtifactDisposition.ANALYZED or (
+            artifact["disposition"] == ArtifactDisposition.OUT_OF_SCOPE
+            and not artifact.get("reason")
+        ):
+            # Readable text in these files can carry instructions (a printable
+            # GIF/PDF prefix is itself valid text), so text beyond the projection
+            # limit is uninspected rather than out of scope.
+            if reason is None and projection_truncated:
+                reason = LedgerReason.BINARY_TEXT_PROJECTION_LIMIT
+                artifact["reason"] = reason.value
             artifact["disposition"] = (
-                ArtifactDisposition.PARTIAL if partial else ArtifactDisposition.OUT_OF_SCOPE
+                ArtifactDisposition.PARTIAL if reason else ArtifactDisposition.OUT_OF_SCOPE
             )
         content_interpretation_events.append(
             ledger_event(
@@ -3676,7 +3776,7 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
                 reason=LedgerReason.BINARY_TEXT_PROJECTION,
             )
         )
-        if partial:
+        if reason is not None:
             content_interpretation_events.append(
                 ledger_event(
                     outcome=LedgerOutcome.PARTIAL,
@@ -3730,7 +3830,7 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
     llm_components = sorted(llm_file_cache)
     file_cache = dict(llm_file_cache)
     manifest_events: list[InspectionLedgerEvent] = []
-    manifest = _parse_manifest(
+    manifest, manifest_version_source, manifest_path = _parse_manifest(
         skill_dir,
         raw_file_cache=raw_file_cache,
         ledger_events=manifest_events,
@@ -3924,6 +4024,16 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
         if target and target in disposition_by_path:
             reference["disposition"] = disposition_by_path[target]
 
+    remaining_seconds = transitive_remaining_seconds(state)
+    if use_llm and remaining_seconds is not None and remaining_seconds > 0:
+        try:
+            prepare_chat_model_imports()
+        except Exception as exc:
+            # Optional eager imports must preserve normal provider failure handling.
+            logger.debug("Could not prepare AI transport imports (%s)", type(exc).__name__)
+        remaining_seconds = transitive_remaining_seconds(state)
+        if remaining_seconds is not None and remaining_seconds <= 0:
+            logger.debug("Workflow deadline reached while preparing AI transport imports")
     model_config = build_model_config() if use_llm else {}
     llm_provenance = (
         capture_llm_provenance(model_config)
@@ -3970,6 +4080,8 @@ def build_context(state: SkillspectorState) -> dict[str, object]:
         "ast_cache": {},
         "python_ast_cache_key": python_ast_cache_key,
         "manifest": manifest,
+        "manifest_path": manifest_path,
+        "manifest_version_source": manifest_version_source,
         "previous_manifest": None,
         "model_config": model_config,
         "llm_provenance": llm_provenance,

@@ -36,6 +36,7 @@ from skillspector.inspection_ledger import (
     LedgerOutcome,
     LedgerReason,
     LedgerRecordType,
+    bounded_inspection_notices,
     ledger_event,
 )
 from skillspector.logging_config import get_logger
@@ -43,7 +44,18 @@ from skillspector.models import Finding
 
 logger = get_logger(__name__)
 
-DEFAULT_MAX_WORKFLOW_SECONDS = 600.0
+DEFAULT_MAX_WORKFLOW_SECONDS = 1080.0
+
+
+@dataclass(frozen=True)
+class PreparedReport:
+    """Immutable, serialized presentation snapshot, never live workflow state.
+
+    Renderers decode their own copies, so neither a renderer nor a consumer of
+    its output can change the assessment used by subsequent formats.
+    """
+
+    payload: bytes
 
 
 def _workflow_max_seconds_from_environment(value: str | None) -> float:
@@ -199,35 +211,45 @@ def merge_inspection_ledger(
         except (TypeError, ValueError):
             prior_observed = len(existing)
         observed = max(len(existing), prior_observed) + len(updates)
-        return [
-            *existing[:-1][: limit - 1],
-            ledger_event(
-                outcome=LedgerOutcome.PARTIAL,
-                record_type=LedgerRecordType.SYSTEM,
-                phase="ledger_output",
-                path=str(prior.get("path", "SKILL.md")),
-                reason=LedgerReason.OUTPUT_LIMIT,
-                observed_records=observed,
-                limit_records=limit,
-            ),
-        ]
+        retained = existing[:-1][: limit - 1]
+        omitted = [*existing[len(retained) :], *updates]
+        path = str(prior.get("path", "SKILL.md"))
+    else:
+        combined = [*existing, *updates]
+        if len(combined) <= limit:
+            return combined
+        retained = combined[: limit - 1]
+        omitted = combined[limit - 1 :]
+        observed = len(combined)
+        path = str(omitted[0].get("path", "SKILL.md"))
 
-    combined = [*existing, *updates]
-    if len(combined) <= limit:
-        return combined
-    overflow = combined[limit - 1]
+    failed = any(event.get("outcome") == LedgerOutcome.FAILED for event in omitted)
     return [
-        *combined[: limit - 1],
+        *retained,
         ledger_event(
-            outcome=LedgerOutcome.PARTIAL,
+            outcome=LedgerOutcome.FAILED if failed else LedgerOutcome.PARTIAL,
             record_type=LedgerRecordType.SYSTEM,
             phase="ledger_output",
-            path=str(overflow.get("path", "SKILL.md")),
+            path=path,
             reason=LedgerReason.OUTPUT_LIMIT,
-            observed_records=len(combined),
+            observed_records=observed,
             limit_records=limit,
         ),
     ]
+
+
+def merge_inspection_notices(
+    existing: list[dict[str, object]], updates: list[dict[str, object]]
+) -> list[dict[str, object]]:
+    return bounded_inspection_notices([*existing, *updates])
+
+
+class ManifestVersionSource(TypedDict):
+    """Source coordinates retained by the bounded manifest parser."""
+
+    path: str
+    line: int
+    snippet: str | None
 
 
 class SkillspectorState(TypedDict, total=False):
@@ -237,9 +259,13 @@ class SkillspectorState(TypedDict, total=False):
     input_path: str | None
     # Only trusted local transports may use the operator's Git credentials.
     allow_git_credentials: bool
+    # Sanitized report-only acquisition identity; never used to resolve findings.
+    input_origin: dict[str, str] | None
     skill_path: str | None
     # Relative identity of a wrapped/downloaded explicit file, distinct from passive assets.
     primary_file_path: str | None
+    # Local parent used only for bounded path-metadata checks on single-file scans.
+    primary_file_parent_path: str | None
     # Set/reset by resolve_input from the actual selected source. None means
     # materialization could not establish a current-skill identity; analyzers
     # must not substitute generated directory names or manifest-only aliases.
@@ -267,6 +293,9 @@ class SkillspectorState(TypedDict, total=False):
     # External-model consumers use the redacted projection for sensitive local files.
     llm_file_cache: dict[str, str]
     artifact_inventory: list[ArtifactRecord]
+    # Opt-in, local-only inspection of exact artifacts from supported npm locks.
+    inspect_dependencies: bool
+    dependency_inspection: dict[str, object]
     artifact_references: list[BundleReference]
     reference_resolution: dict[str, object]
     # Retained for compatibility with the persisted workflow-state schema.
@@ -275,12 +304,16 @@ class SkillspectorState(TypedDict, total=False):
     # outside state because they are not checkpoint-serializable.
     python_ast_cache_key: str | None
     manifest: dict[str, object]
+    manifest_path: str | None
+    manifest_version_source: ManifestVersionSource | None
     previous_manifest: dict[str, object] | None
 
     # Accumulated canonical findings. Same-ID meta updates replace in place.
     findings: Annotated[list[Finding], merge_findings_by_id]
     inspection_ledger: Annotated[list[InspectionLedgerEvent], merge_inspection_ledger]
+    inspection_notices: Annotated[list[dict[str, object]], merge_inspection_notices]
     analyzer_status_events: Annotated[list[AnalyzerStatusEvent], operator.add]
+    osv_lookup: dict[str, object]
     effective_finding_ids: list[str]
     # Whether meta-analysis had provider-eligible findings when it ran.  This
     # snapshot prevents later coverage findings from being mistaken for work
@@ -317,6 +350,8 @@ class SkillspectorState(TypedDict, total=False):
     # When it is inside the scan target, build_context excludes only that file
     # so waiver text cannot scan itself or enter regenerated fingerprints.
     baseline_path: str | None
+    # Explicit root opt-in for a local ZIP, applied after safe materialization.
+    use_shipped_baseline: bool
     show_suppressed: bool
     suppressed_findings: list[object]
     # Kept findings as baseline suppression saw them: one per occurrence, before
@@ -341,6 +376,7 @@ class SkillspectorState(TypedDict, total=False):
     # Output: report node writes formatted string here
     output_format: str
     report_body: str
+    prepared_report: PreparedReport
 
     # LLM: when False, LLM-based nodes (meta_analyzer, mcp_tool_poisoning's TP4,
     # and the semantic_* analyzers) return immediately without calling the LLM.
@@ -470,7 +506,9 @@ class AnalyzerNodeResponse(TypedDict):
 
     findings: list[Finding]
     inspection_ledger: NotRequired[list[InspectionLedgerEvent]]
+    inspection_notices: NotRequired[list[dict[str, object]]]
     analyzer_status_events: NotRequired[list[AnalyzerStatusEvent]]
+    osv_lookup: NotRequired[dict[str, object]]
     structured_summaries: NotRequired[list[dict[str, object]]]
     # LLM-backed analyzers also report one telemetry record; static analyzers
     # omit it (NotRequired keeps the key optional for them).

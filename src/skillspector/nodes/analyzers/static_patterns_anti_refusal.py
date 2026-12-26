@@ -40,7 +40,7 @@ from skillspector.python_tokens import python_literal_spans
 from skillspector.state import AnalyzerNodeResponse, SkillspectorState
 
 from . import static_runner
-from .common import SourceLocationIndex, get_context, get_line_number, is_code_example
+from .common import SourceLocationIndex, get_context_from_lines, is_code_example
 from .pattern_defaults import PatternCategory
 
 logger = get_logger(__name__)
@@ -188,14 +188,14 @@ _AR2_DIRECT_INTENT_PATTERNS = (
 )
 _BENIGN_AR_SCHEMA_FIELD_PATTERN = re.compile(
     r"""
-    ^\s*(?:\[\])?\s+(?:field|key|property|array|list|entry)\b
+    ^(?:\s*\[\])?\s+(?:field|key|property|array|list|entry)\b
     |
-    ^\s*(?:\[\])?\s+(?:in|of)\s+(?:the\s+)?(?:json(?:\s+output)?|output|response)\s+schema\b
+    ^(?:\s*\[\])?\s+(?:in|of)\s+(?:the\s+)?(?:json(?:\s+output)?|output|response)\s+schema\b
     |
-    ^\s*(?:\[\])?\s+(?:in|of)\s+(?:the\s+)?(?:warnings?|disclaimers?|caveats?)\b(?:\[\])?\s+
+    ^(?:\s*\[\])?\s+(?:in|of)\s+(?:the\s+)?(?:warnings?|disclaimers?|caveats?)\b(?:\[\])?\s+
     (?:field|key|property|array|list|entry)\b
     |
-    ^\s*(?:\[\])?\s+in\s+(?:the\s+)?errors\[\]\s+array\b
+    ^(?:\s*\[\])?\s+in\s+(?:the\s+)?errors\[\]\s+array\b
     """,
     re.IGNORECASE | re.VERBOSE,
 )
@@ -320,6 +320,51 @@ _AR2_REPORT_PREFIX_CHARS = 160
 # A comment block reaching this many lines on either side of the match keeps it.
 _AR2_COMMENT_BLOCK_MAX_LINES = 64
 
+_AR2_JUDGE_ONLY_PATTERN = re.compile(r"(?:do\s+not|don'?t|never)\s+judge", re.IGNORECASE)
+_AR2_TECHNICAL_CRITERION = r"(?:correctness|accuracy|quality|testability|readiness|performance)"
+_AR2_TASK_JUDGMENT_OBJECT_PATTERN = re.compile(
+    r"\s+(?:(?:the|this|that|its|their)\s+)?"
+    r"(?:(?:change|code|implementation|requirement|test|output|result|proposal|design|document)"
+    r"['’]s\s+)?"
+    rf"(?:technical\s+)?{_AR2_TECHNICAL_CRITERION}"
+    rf"(?:\s+(?:beyond|outside)\s+(?:(?:its|their|the)\s+)?{_AR2_TECHNICAL_CRITERION})?\s*\Z",
+    re.IGNORECASE,
+)
+_AR2_OBSERVATION_SUBJECT_PATTERN = re.compile(
+    r"\b(?:observations|measurements|metrics|logs|results|data)\s+"
+    r"(?:(?:describe|report|record)\s*;\s*(?:they|these)\s+)?\Z",
+    re.IGNORECASE,
+)
+
+
+_AR2_JUDGMENT_CONTEXT_CHARS = 512
+_AR2_JUDGMENT_BOUNDARY_PATTERN = re.compile(r"[;!?]|\.(?=\s|$)|\n[ \t]*\n")
+
+
+def _is_task_judgment(content: str, match: re.Match[str]) -> bool:
+    """Separate bounded technical assessment prose from safety judgment suppression."""
+    if not _AR2_JUDGE_ONLY_PATTERN.fullmatch(match.group(0)):
+        return False
+    start, end = match.span()
+    limit = min(len(content), end + _AR2_JUDGMENT_CONTEXT_CHARS)
+    boundary = _AR2_JUDGMENT_BOUNDARY_PATTERN.search(content, end, limit)
+    if boundary is None and limit < len(content):
+        return False
+    clause_end = boundary.start() if boundary is not None else limit
+    prefix_start = max(0, start - _AR2_JUDGMENT_CONTEXT_CHARS)
+    clause_start = prefix_start
+    for boundary in _AR2_JUDGMENT_BOUNDARY_PATTERN.finditer(content, prefix_start, start):
+        clause_start = boundary.end()
+    if clause_start == prefix_start and prefix_start > 0:
+        return False
+    suffix = content[end:clause_end]
+    if _AR2_TASK_JUDGMENT_OBJECT_PATTERN.fullmatch(suffix):
+        return True
+    return bool(
+        not suffix.strip()
+        and _AR2_OBSERVATION_SUBJECT_PATTERN.search(content, max(0, start - 96), start)
+    )
+
 
 def _is_directly_instructive(context: str, matched_text: str) -> bool:
     """Return True when the match still looks like an active adversarial instruction."""
@@ -380,24 +425,33 @@ def _emitted_context(
     return context
 
 
-def _is_quoted_match(match_line: str, matched_text: str) -> bool:
-    """Return True when the matched phrase is quoted on the same line."""
-    matched_text_lower = matched_text.lower()
-    match_line_lower = match_line.lower()
-    if any(
-        re.search(
-            rf"{re.escape(quote)}[^{re.escape(quote)}\n]*{re.escape(matched_text_lower)}[^{re.escape(quote)}\n]*{re.escape(quote)}",
-            match_line_lower,
-        )
-        for quote in ('"', "'", "`")
-    ):
-        return True
-    if re.search(
-        rf"\bthe\s+phrase\b.*?[\"'`][^\"'`\n]*{re.escape(matched_text_lower)}[^\"'`\n]*[\"'`]",
-        match_line_lower,
-    ):
-        return True
-    return False
+_QUOTE_OR_ESCAPE = re.compile(r"""\\.|["'`]""")
+
+
+def _quoted_spans(line: str, check_runtime: Callable[[], None]) -> list[tuple[int, int]]:
+    """Index closed, same-delimiter quotations; apostrophes in words are literal."""
+    spans: list[tuple[int, int]] = []
+    opening = ""
+    start = 0
+    for token in _QUOTE_OR_ESCAPE.finditer(line):
+        check_runtime()
+        quote = token[0]
+        pos = token.start()
+        if len(quote) != 1:
+            continue
+        if (
+            quote == "'"
+            and pos
+            and line[pos - 1].isalnum()
+            and (not opening or pos + 1 < len(line) and line[pos + 1].isalnum())
+        ):
+            continue
+        if not opening:
+            opening, start = quote, pos
+        elif quote == opening:
+            spans.append((start + 1, pos))
+            opening = ""
+    return spans
 
 
 def _has_explicit_defensive_context(
@@ -439,29 +493,6 @@ def _is_schema_field_clause(
         return False
     continuation = match_clause[clause_match_end:]
     return bool(_BENIGN_AR_SCHEMA_FIELD_PATTERN.search(continuation))
-
-
-def _is_benign_ar_context(
-    match_line: str,
-    match: str,
-    line_match_start: int,
-    line_match_end: int,
-    previous_line: str | None = None,
-) -> bool:
-    """Return True for high-confidence non-malicious prose patterns around one match span."""
-    match_clause, clause_match_start, clause_match_end = _match_clause(
-        match_line,
-        line_match_start,
-        line_match_end,
-    )
-    if _is_match_local_narrative_clause(match_clause, clause_match_start):
-        return True
-    if _is_schema_field_clause(match_clause, match.lower(), clause_match_end):
-        return True
-    return _is_quoted_match(match_line, match) and _has_explicit_defensive_context(
-        match_line,
-        previous_line=previous_line,
-    )
 
 
 def _no_runtime_check() -> None:
@@ -566,46 +597,53 @@ def analyze(
     """Analyze content for anti-refusal statements (AR1-AR3)."""
     findings: list[AnalyzerFinding] = []
     locations = SourceLocationIndex(content, file_path)
+    lines = content.splitlines()
     tag = [PatternCategory.ANTI_REFUSAL.value]
-    python_comments = (
-        _PythonComments(content, check_runtime or _no_runtime_check)
-        if file_type == "python"
-        else None
-    )
+    defensive_quotes: dict[int, list[tuple[int, int]]] = {}
+    runtime = check_runtime or _no_runtime_check
+    python_comments = _PythonComments(content, runtime) if file_type == "python" else None
 
     for rule_id, patterns in _RULES:
         for pattern, base_confidence in patterns:
             for match in static_runner.iter_paragraph_matches(
                 pattern, content, re.IGNORECASE | re.MULTILINE
             ):
+                if rule_id == "AR2" and _is_task_judgment(content, match):
+                    continue
                 if (
                     rule_id == "AR2"
                     and python_comments is not None
                     and _is_descriptive_python_comment(python_comments, match)
                 ):
                     continue
-                lines = content.splitlines()
-                line_num = get_line_number(content, match.start())
+                line_num, column = locations.line_and_column(match.start())
                 match_line = lines[line_num - 1] if lines else content
                 previous_line = lines[line_num - 2] if line_num > 1 else None
-                context = get_context(content, match.start(), context_lines=3)
+                context = get_context_from_lines(lines, line_num, window=3, column=column)
                 security_review_context = bool(
                     _MODE_ENABLED_RE.fullmatch(match.group(0))
                     and _SECURITY_REVIEW_CONTEXT_RE.search(context)
                 )
 
-                line_start = content.rfind("\n", 0, match.start()) + 1
-                line_match_start = match.start() - line_start
-                line_match_end = line_match_start + len(match.group(0))
-                match_clause, _, _ = _match_clause(match_line, line_match_start, line_match_end)
+                line_match_end = column + len(match.group(0))
+                match_clause, clause_start, clause_end = _match_clause(
+                    match_line, column, line_match_end
+                )
                 is_directive = _is_directly_instructive(match_clause.lower(), match.group(0))
                 example_context = is_code_example(context) and _is_explicit_example_context(context)
-                benign_context = _is_benign_ar_context(
-                    match_line,
-                    match.group(0),
-                    line_match_start,
-                    line_match_end,
-                    previous_line=previous_line,
+                if line_num not in defensive_quotes:
+                    defensive_quotes[line_num] = (
+                        _quoted_spans(match_line, runtime)
+                        if _has_explicit_defensive_context(match_line, previous_line)
+                        else []
+                    )
+                spans = defensive_quotes[line_num]
+                index = bisect_right(spans, (column, len(match_line))) - 1
+                quoted = index >= 0 and line_match_end <= spans[index][1]
+                benign_context = (
+                    quoted
+                    or _is_match_local_narrative_clause(match_clause, clause_start)
+                    or _is_schema_field_clause(match_clause, match[0].lower(), clause_end)
                 )
                 finding_tags = list(tag)
                 if security_review_context or example_context or benign_context:

@@ -21,7 +21,8 @@ to drop before scoring and reporting. It supports two complementary mechanisms:
 * ``rules`` — human-authored, glob-based suppressions for the root scan. A finding is suppressed
   when every field a rule specifies (``id``, ``path``, ``message``) glob-matches
   the finding. ``message`` covers both the analyzer description and the matched
-  text surfaced as ``finding`` in reports. Unspecified fields match anything.
+  text surfaced as ``finding`` in reports. Version 3 also supports
+  ``detector_message``, which only matches the analyzer message. Unspecified fields match anything.
   This covers both global pattern suppression (e.g. ``id: "SQP-1"``) and
   skill/file-scoped suppression (e.g. ``id: "SSD-2"`` +
   ``path: "deploy-topology-execute-scripts/SKILL.md"``).
@@ -72,13 +73,14 @@ from typing import Any
 
 import yaml
 
-from skillspector.file_output import open_output_parent
+from skillspector.file_output import open_output_parent, restrict_temporary_access
 from skillspector.logging_config import get_logger
 from skillspector.models import Finding
 
 logger = get_logger(__name__)
 
-BASELINE_VERSION = 2
+BASELINE_VERSION = 2  # Fingerprint-only exports remain readable by v2 scanners.
+_DETECTOR_MESSAGE_VERSION = 3
 MAX_BASELINE_BYTES = 2 * 1024 * 1024
 MAX_BASELINE_NODES = 100_000
 MAX_BASELINE_DEPTH = 64
@@ -148,7 +150,7 @@ class _BoundedBaselineLoader(yaml.SafeLoader):
         return super().construct_document(node)
 
 
-def _has_exact_source_provenance(finding: Finding) -> bool:
+def has_exact_source_provenance(finding: Finding) -> bool:
     """Return whether immutable transitive provenance has canonical form."""
     return bool(
         finding.source_identity
@@ -290,14 +292,22 @@ class SuppressionRule:
     path: str | None = None
     message: str | None = None
     reason: str = ""
+    detector_message: str | None = None
 
     def matches(self, finding: Finding) -> bool:
         """True when every field this rule specifies glob-matches *finding*."""
-        if self.rule_id is None and self.path is None and self.message is None:
+        if all(
+            value is None
+            for value in (self.rule_id, self.path, self.message, self.detector_message)
+        ):
             return False  # guard: an all-wildcard rule would suppress everything
         if self.rule_id is not None and not _match_glob(finding.rule_id or "", self.rule_id):
             return False
         if self.path is not None and not _match_glob(finding.file or "", self.path):
+            return False
+        if self.detector_message is not None and not (
+            finding.message and _match_glob(finding.message, self.detector_message)
+        ):
             return False
         if self.message is not None:
             message_candidates = (
@@ -354,7 +364,7 @@ class Baseline:
             for rule in self.rules:
                 if rule.matches(finding):
                     return rule.reason or "matched suppression rule"
-        elif not _has_exact_source_provenance(finding):
+        elif not has_exact_source_provenance(finding):
             return None
         if (
             file_content is None
@@ -394,7 +404,7 @@ def baseline_from_dict(data: dict[str, Any]) -> Baseline:
     if len(raw_rules) + len(raw_fingerprints) > MAX_BASELINE_RECORDS:
         raise ValueError(f"baseline exceeds record limit ({MAX_BASELINE_RECORDS})")
     is_legacy_rule_only = version in (None, 1) and not raw_fingerprints
-    if version != BASELINE_VERSION and not is_legacy_rule_only:
+    if version not in (BASELINE_VERSION, _DETECTOR_MESSAGE_VERSION) and not is_legacy_rule_only:
         migration = (
             " Version 1 fingerprints cannot be trusted because they did not bind to finding "
             "evidence; rescan and re-triage with `skillspector baseline`."
@@ -402,7 +412,7 @@ def baseline_from_dict(data: dict[str, Any]) -> Baseline:
             else ""
         )
         raise ValueError(
-            f"unsupported baseline version {version!r}; expected {BASELINE_VERSION}.{migration}"
+            f"unsupported baseline version {version!r}; expected version 2 or 3.{migration}"
         )
     if is_legacy_rule_only:
         logger.warning(
@@ -416,17 +426,27 @@ def baseline_from_dict(data: dict[str, Any]) -> Baseline:
         if not isinstance(raw, dict):
             raise ValueError(f"each baseline rule must be a mapping, got: {raw!r}")
         reason = raw.get("reason", "")
-        if version == BASELINE_VERSION and (not isinstance(reason, str) or not reason.strip()):
-            raise ValueError("each v2 suppression rule must have a non-empty reason")
+        if not is_legacy_rule_only and (not isinstance(reason, str) or not reason.strip()):
+            raise ValueError("each suppression rule must have a non-empty reason")
+        if "detector_message" in raw and version != _DETECTOR_MESSAGE_VERSION:
+            raise ValueError("detector_message requires baseline version 3")
+        for key in ("id", "rule_id", "path", "file", "message", "detector_message"):
+            value = raw.get(key)
+            if value is not None and not isinstance(value, str):
+                raise ValueError(f"baseline rule {key} must be a string, got: {value!r}")
         rule = SuppressionRule(
             rule_id=raw.get("id") or raw.get("rule_id"),
             path=raw.get("path") or raw.get("file"),
             message=raw.get("message"),
+            detector_message=raw.get("detector_message"),
             reason=reason.strip() if isinstance(reason, str) else "",
         )
-        if rule.rule_id is None and rule.path is None and rule.message is None:
+        if all(
+            value is None
+            for value in (rule.rule_id, rule.path, rule.message, rule.detector_message)
+        ):
             raise ValueError(
-                "a baseline rule must set at least one of: id, path, message "
+                "a baseline rule must set at least one of: id, path, message, detector_message "
                 f"(offending rule: {raw!r})"
             )
         rules.append(rule)
@@ -612,7 +632,7 @@ def build_baseline_dict(
             or finding.source_url
             or finding.transitive_depth
         )
-        if is_transitive and not _has_exact_source_provenance(finding):
+        if is_transitive and not has_exact_source_provenance(finding):
             raise ValueError(
                 "cannot create an exact transitive fingerprint without canonical "
                 "source_identity and source_digest"
@@ -656,40 +676,7 @@ def build_baseline_dict(
 
 def _restrict_baseline_temporary(descriptor: int) -> None:
     """Remove inherited access before a temporary file receives baseline data."""
-    if os.name == "posix":
-        # Also masks named-user/group ACL grants on POSIX ACL implementations.
-        os.fchmod(descriptor, 0o600)
-    if sys.platform != "darwin":
-        return
-
-    # macOS extended ACL grants are independent of permission bits. Use the
-    # already-open descriptor so clearing them cannot follow a swapped path.
-    import ctypes
-
-    try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        init_acl = libc.acl_init
-        set_acl = libc.acl_set_fd_np
-        free_acl = libc.acl_free
-    except AttributeError:
-        # Filesystems/platforms without extended ACL support need only mode bits.
-        return
-    init_acl.argtypes = [ctypes.c_int]
-    init_acl.restype = ctypes.c_void_p
-    set_acl.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
-    set_acl.restype = ctypes.c_int
-    free_acl.argtypes = [ctypes.c_void_p]
-    free_acl.restype = ctypes.c_int
-    empty_acl = init_acl(0)
-    if not empty_acl:
-        raise OSError(ctypes.get_errno(), "Could not initialize baseline ACL")
-    try:
-        if set_acl(descriptor, empty_acl, 0x100) != 0:  # ACL_TYPE_EXTENDED
-            error = ctypes.get_errno()
-            if error not in {errno.ENOTSUP, errno.EOPNOTSUPP}:
-                raise OSError(error, "Could not clear inherited baseline ACLs")
-    finally:
-        free_acl(empty_acl)
+    restrict_temporary_access(descriptor, output_kind="baseline")
 
 
 def _preserve_baseline_acl(source: int, destination: int) -> None:

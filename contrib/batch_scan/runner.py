@@ -136,7 +136,7 @@ _patches_depth: int = 0  # nesting counter — safe for re-entrant context manag
 _original_base_init = LLMAnalyzerBase.__init__
 
 
-def _patched_base_init(self, base_prompt, model, *, node="llm_analyzer", timeout=None):
+def _patched_base_init(self, base_prompt, model, **kwargs):
     """Set response_schema=None on the instance dict BEFORE original init.
 
     Relies on Python MRO guarantee: instance.__dict__ is always checked
@@ -144,7 +144,7 @@ def _patched_base_init(self, base_prompt, model, *, node="llm_analyzer", timeout
     a library internal.
     """
     self.response_schema = None
-    _original_base_init(self, base_prompt, model, node=node, timeout=timeout)
+    _original_base_init(self, base_prompt, model, **kwargs)
 
 
 # -- Patch 2: LLMAnalyzerBase.parse_response handles raw JSON --------------
@@ -794,6 +794,35 @@ def run_one(
             entry["issues"] = list(entry.get("issues", [])) + annotate_findings(
                 [finding.to_dict() for finding in gap_findings], detected_language
             )
+            if gap_findings:
+                from skillspector.nodes.report import _compute_risk_score
+
+                findings = result.get(
+                    "active_findings",
+                    result.get("filtered_findings", result.get("findings", [])),
+                )
+                if not isinstance(findings, list):
+                    findings = []
+                component_metadata = result.get("component_metadata")
+                if not isinstance(component_metadata, list):
+                    component_metadata = []
+                score, severity, recommendation = _compute_risk_score(
+                    findings + gap_findings,
+                    bool(result.get("has_executable_scripts", False)),
+                    component_metadata,
+                )
+                risk_assessment = entry.get("risk_assessment")
+                if (
+                    recommendation == "SAFE"
+                    and isinstance(risk_assessment, dict)
+                    and risk_assessment.get("recommendation") == "CAUTION"
+                ):
+                    recommendation = "CAUTION"
+                entry["risk_assessment"] = {
+                    "score": score,
+                    "severity": severity,
+                    "recommendation": recommendation.replace("_", " "),
+                }
             entry["enhancements"]["gap_fill_applied"] = bool(file_cache) and gap_error is None
             entry["enhancements"]["gap_fill_findings"] = len(gap_findings)
             if gap_error is not None:

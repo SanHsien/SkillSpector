@@ -53,6 +53,7 @@ from skillspector.state import (
     transitive_remaining_seconds,
 )
 
+from .canonical_sink import resolve_to_canonical_sink
 from .common import (
     apply_import_aliases,
     build_type_map,
@@ -60,7 +61,6 @@ from .common import (
     get_context_from_lines,
     resolve_call_name_typed,
     resolve_dotted_name,
-    resolve_dynamic_import_call,
 )
 from .static_runner import (
     MAX_FILE_CHARS,
@@ -299,12 +299,13 @@ def _resolve_sink_name(
     type_map: dict[str, str] | None = None,
     aliases: dict[str, str] | None = None,
 ) -> str | None:
-    """Resolve a call to its canonical sink name, including dynamic-import chains.
+    """Resolve a call to its canonical sink name through the canonicalization chokepoint.
 
-    Wraps :func:`resolve_call_name_typed` (type-/alias-aware resolution) and falls back
-    to :func:`resolve_dynamic_import_call` so that
-    ``importlib.import_module('subprocess').run(...)`` resolves to ``'subprocess.run'``
-    and re-enters ``_EXEC_SINKS`` like the statically-imported form would.
+    Delegates to :func:`resolve_to_canonical_sink`, which reduces every spelling —
+    type-/alias-aware names, ``importlib.import_module('subprocess').run(...)``,
+    reflective ``getattr(os, "system")(...)`` and subscript ``__builtins__["exec"](...)``
+    / ``vars(builtins)["exec"](...)`` — to the bare/dotted id so it re-enters
+    ``_EXEC_SINKS`` like the statically-imported form would.
     """
     if (
         isinstance(node.func, ast.Attribute)
@@ -313,11 +314,10 @@ def _resolve_sink_name(
         and resolve_call_name_typed(node.func.value, type_map, aliases)
         == "urllib.request.build_opener"
     ):
+        # ``build_opener(...).open(url)`` has no dotted name of its own; keep this
+        # special case ahead of the chokepoint so it still maps to its network sink.
         return "urllib.request.build_opener.open"
-    name = resolve_call_name_typed(node, type_map, aliases)
-    if name is None:
-        name = resolve_dynamic_import_call(node, aliases)
-    return name
+    return resolve_to_canonical_sink(node, aliases, type_map)
 
 
 def _classify(name: str, categories: list[tuple[frozenset[str], str]], default: str) -> str:
@@ -398,19 +398,22 @@ def _find_nested_sources(
     type_map: dict[str, str] | None = None,
     aliases: dict[str, str] | None = None,
     check_runtime: Callable[[], None] | None = None,
-) -> list[tuple[str, ast.Call]]:
-    """Walk children to find source calls nested inside a sink call."""
-    results: list[tuple[str, ast.Call]] = []
+) -> list[tuple[str, ast.AST]]:
+    """Walk children to find source expressions nested inside a sink call."""
+    results: list[tuple[str, ast.AST]] = []
     for child in ast.walk(node):
         if check_runtime is not None:
             check_runtime()
         if child is node:
             continue
-        if not isinstance(child, ast.Call):
-            continue
-        name = resolve_call_name_typed(child, type_map, aliases)
-        if name and name in _ALL_SOURCES:
-            results.append((name, child))
+        if isinstance(child, ast.Call):
+            name = _call_source(child, type_map, aliases)
+            if name is not None:
+                results.append((name, child))
+        elif isinstance(child, ast.Subscript):
+            name = _credential_subscript(child, aliases or {})
+            if name is not None:
+                results.append((name, child))
     return results
 
 
@@ -1568,7 +1571,7 @@ class _TaintGraph:
         with the lanes it is for: in lanes 0 and 1 the most severe source
         call (the first in walk order among equals), in lane 2 the first
         source call in walk order (the one earlier releases took); or an
-        ``os.environ[...]`` subscript as the whole expression.
+        credential subscript, including one nested in a container or call.
         """
         index = self.index
         name_key = index.name_key
@@ -1609,6 +1612,14 @@ class _TaintGraph:
                 if opaque_lambdas and isinstance(child.func, ast.Lambda):
                     # An immediately called lambda yields its body's value.
                     queue.append(child.func.body)
+            elif isinstance(child, ast.Subscript):
+                source = _credential_subscript(child, self.aliases)
+                if source is not None:
+                    ranks = _LANE_RANKS[_SOURCE_INDEX[source]]
+                    for lane in _LANES:
+                        if ranks[lane] > best_rank[lane]:
+                            best[lane], best_rank[lane] = source, ranks[lane]
+                    continue
             elif isinstance(child, ast.Attribute):
                 view = index.attribute_view(child)
                 if view is not None:
@@ -2216,7 +2227,11 @@ def _analyze_python(
             aliases,
             check_runtime,
         ):
-            if src_name == "open" and _is_open_for_write(src_node):
+            if (
+                src_name == "open"
+                and isinstance(src_node, ast.Call)
+                and _is_open_for_write(src_node)
+            ):
                 continue
             rule = _pick_rule(src_name, sink_name, is_direct=True)
             src_cat = _classify(src_name, _SOURCE_CATEGORIES, "data source")

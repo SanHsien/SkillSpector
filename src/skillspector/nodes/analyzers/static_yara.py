@@ -55,6 +55,7 @@ from skillspector.inspection_ledger import (
 from skillspector.logging_config import get_logger
 from skillspector.models import AnalyzerFinding, Finding, Location, Severity
 from skillspector.state import (
+    MAX_WORKFLOW_SECONDS,
     AnalyzerNodeResponse,
     SkillspectorState,
     transitive_remaining_seconds,
@@ -163,6 +164,7 @@ class _YaraRuleLoadBudget:
     active_limit_seconds: float
     workflow_started_at: float
     workflow_limit_seconds: float
+    lock_limit_seconds: float | None = None
 
 
 _RULE_LOAD_DEADLINE: ContextVar[_YaraRuleLoadBudget | None] = ContextVar(
@@ -175,6 +177,7 @@ def _new_rule_load_budget(
     *,
     workflow_limit_seconds: float,
     workflow_started_at: float | None = None,
+    lock_limit_seconds: float | None = None,
 ) -> _YaraRuleLoadBudget:
     """Create one active-processing budget nested inside a wall-clock budget."""
     return _YaraRuleLoadBudget(
@@ -184,6 +187,7 @@ def _new_rule_load_budget(
             time.monotonic() if workflow_started_at is None else workflow_started_at
         ),
         workflow_limit_seconds=workflow_limit_seconds,
+        lock_limit_seconds=lock_limit_seconds,
     )
 
 
@@ -283,8 +287,14 @@ class _RulesLockWithinDeadline:
         if budget is None:
             _RULES_LOCK.acquire()
             return
-        elapsed = max(0.0, time.monotonic() - budget.workflow_started_at)
-        remaining = budget.workflow_limit_seconds - elapsed
+        wait_started_at = time.monotonic()
+        limit_started_at = budget.workflow_started_at
+        limit = budget.workflow_limit_seconds
+        remaining = limit - max(0.0, wait_started_at - limit_started_at)
+        if budget.lock_limit_seconds is not None and budget.lock_limit_seconds < remaining:
+            # Only time spent acquiring the lock counts against its own wait cap.
+            limit_started_at = wait_started_at
+            limit = remaining = budget.lock_limit_seconds
         acquired = (
             _RULES_LOCK.acquire(timeout=remaining)
             if remaining > 0
@@ -294,8 +304,8 @@ class _RulesLockWithinDeadline:
             raise _YaraRuleResourceLimitError(
                 LedgerReason.RUNTIME_LIMIT,
                 {
-                    "observed_seconds": max(0.0, time.monotonic() - budget.workflow_started_at),
-                    "limit_seconds": budget.workflow_limit_seconds,
+                    "observed_seconds": max(0.0, time.monotonic() - limit_started_at),
+                    "limit_seconds": limit,
                 },
             )
 
@@ -303,7 +313,7 @@ class _RulesLockWithinDeadline:
         _RULES_LOCK.release()
 
 
-def _collect_rule_files(*dirs: Path) -> list[Path]:
+def _collect_rule_files(*dirs: Path, required_dir: Path | None = None) -> list[Path]:
     """Collect YARA files with bounded no-follow deterministic traversal."""
     files: list[Path] = []
     seen: set[Path] = set()
@@ -321,10 +331,17 @@ def _collect_rule_files(*dirs: Path) -> list[Path]:
         try:
             root_stat = root.stat(follow_symlinks=False)
         except FileNotFoundError:
-            continue
+            root_stat = None
         except OSError as exc:
             raise _YaraRuleResourceLimitError(LedgerReason.READ_ERROR, {}) from exc
-        if not stat.S_ISDIR(root_stat.st_mode):
+        if root_stat is None or not stat.S_ISDIR(root_stat.st_mode):
+            if root == required_dir:
+                logger.warning(
+                    "%s: user rules directory %s is missing or not a regular directory",
+                    ANALYZER_ID,
+                    root,
+                )
+                raise _YaraRuleResourceLimitError(LedgerReason.READ_ERROR, {})
             continue
         stack: list[tuple[Path, int]] = [(root, 0)]
         while stack:
@@ -601,12 +618,11 @@ def _load_rules(extra_dir: Path | None = None) -> yara.Rules | None:
         _rules_skipped_count = 0
 
         dirs = [_BUILTIN_RULES_DIR]
-        if extra_dir and extra_dir.is_dir():
+        if extra_dir is not None:
             dirs.append(extra_dir)
-        elif extra_dir:
-            logger.warning("%s: user rules directory %s does not exist", ANALYZER_ID, extra_dir)
 
-        rule_files = _collect_rule_files(*dirs)
+        # Validate the requested root during discovery, before any cache hit.
+        rule_files = _collect_rule_files(*dirs, required_dir=extra_dir)
         if not rule_files:
             logger.info("%s: no YARA rule files found", ANALYZER_ID)
             # Non-populating: discard the entry instead of leaving the previous
@@ -1322,25 +1338,23 @@ def node(state: SkillspectorState) -> AnalyzerNodeResponse:
             },
         )
 
-    rule_load_seconds = min(
-        MAX_YARA_RULE_LOAD_SECONDS,
-        max(0.0, initial_remaining)
-        if initial_remaining is not None
-        else MAX_YARA_RULE_LOAD_SECONDS,
-    )
+    # Without a shared deadline, use the workflow wall bound for scheduling
+    # delays. Keep the shorter CPU allowance and lock wait independent of it.
     workflow_load_seconds = (
-        max(0.0, initial_remaining) if initial_remaining is not None else MAX_YARA_RULE_LOAD_SECONDS
+        MAX_WORKFLOW_SECONDS if initial_remaining is None else max(0.0, initial_remaining)
     )
     load_budget = _new_rule_load_budget(
-        rule_load_seconds,
+        min(MAX_YARA_RULE_LOAD_SECONDS, workflow_load_seconds),
         workflow_limit_seconds=workflow_load_seconds,
         workflow_started_at=workflow_load_started_at,
+        lock_limit_seconds=MAX_YARA_RULE_LOAD_SECONDS if initial_remaining is None else None,
     )
     deadline_token = _RULE_LOAD_DEADLINE.set(load_budget)
     try:
         # One transaction: the skip count must describe *these* rules, not
         # whatever a concurrent scan loaded in between.
         rules, rules_skipped = load_rules_with_skips(extra_dir)
+        _check_rule_load_budget(load_budget)
     except _YaraRuleResourceLimitError as exc:
         return _rule_limit_response(exc.reason, dict(exc.metrics))
     finally:

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import ast
 import os
 import shutil
 import subprocess
@@ -502,6 +503,28 @@ def test_real_uv_option_like_source_spelling_has_multiple_branches(
 )
 def test_python_org_macos_interpreter_aliases_are_python(content: str) -> None:
     assert classify_python_source("runner", content) is PythonSourceClassification.PYTHON
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param("#!/usr/bin/env python3\r\npass\r\n", id="env-text"),
+        pytest.param(b"#!/usr/bin/env python3\r\npass\r\n", id="env-bytes"),
+        pytest.param("#!/usr/bin/python3\r\npass\r\n", id="absolute-text"),
+        pytest.param("#!/usr/bin/env -S python3 -B\r\npass\r\n", id="env-split-string"),
+    ],
+)
+def test_crlf_shebang_is_ambiguous(content: str | bytes) -> None:
+    # Direct execution keeps the carriage return in the interpreter name and
+    # fails, but ``python3 runner`` runs the file, so it stays in Python analysis.
+    assert classify_python_source("runner", content) is PythonSourceClassification.AMBIGUOUS
+
+
+def test_crlf_after_a_non_python_shebang_stays_non_python() -> None:
+    assert (
+        classify_python_source("runner", "#!/bin/sh\r\necho hi\r\n")
+        is PythonSourceClassification.NON_PYTHON
+    )
 
 
 @pytest.mark.parametrize(
@@ -1879,6 +1902,31 @@ def test_parse_python_source_exposes_import_aliases() -> None:
     }
     assert parsed.lines == ["import os as operating_system", "from subprocess import run"]
     assert parsed.content == "import os as operating_system\nfrom subprocess import run\n"
+
+
+@pytest.mark.parametrize(
+    "line_end",
+    [
+        pytest.param("\n", id="lf"),
+        pytest.param("\r\n", id="crlf"),
+        pytest.param("\r", id="cr"),
+        pytest.param("\f\n", id="form-feed"),
+        pytest.param("\v\n", id="vertical-tab"),
+        pytest.param("\x1c\n", id="file-separator"),
+        pytest.param("\x85\n", id="next-line"),
+        pytest.param("\u2028\n", id="line-separator"),
+        pytest.param("\u2029\n", id="paragraph-separator"),
+    ],
+)
+def test_parsed_source_lines_follow_python_line_boundaries(line_end: str) -> None:
+    content = f"# section{line_end}label = 'ü'; exec(\n    'payload'\n)\n"
+    parsed = parse_python_source(content, "script.py")
+    assert parsed.tree is not None
+    call = next(node for node in ast.walk(parsed.tree) if isinstance(node, ast.Call))
+
+    assert parsed.source_segment(call) == ast.get_source_segment(content, call)
+    assert parsed.lines[call.lineno - 1] == "label = 'ü'; exec("
+    assert parsed.character_column(call.lineno, call.col_offset) == len("label = 'ü'; ")
 
 
 def test_parse_python_source_retains_syntax_error_result() -> None:
