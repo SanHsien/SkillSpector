@@ -77,8 +77,8 @@ YARA 簽章 + OSV.dev 即時 CVE 查詢），Stage 2 可選的 LLM 語意分析�
   可能是環境造成的，不能直接當成回歸證據。
 - **Windows 全綠是完成判準**：本機 Windows 執行 `tools/dev_check.ps1`（內部是
   `uv run python -m pytest -p tests.fork_platform_skips -m "not integration and not provider" tests/`，
-  並設 `PYTHONUTF8=1`）目前為
-  **15001 passed / 0 failed / 427 skipped / 250 deselected / 4 xfailed**（2026-10-24，上游 2.12.0）。
+  並設 `PYTHONUTF8=1`）0 failed。CI 四片合計為
+  **28222 passed / 0 failed / 796 skipped / 265 deselected / 4 xfailed**（2026-12-27，上游 2.14.0）。
   逐筆判準登記於 [`docs/DIVERGENCE.md`](docs/DIVERGENCE.md)。**不要接受任何新的紅燈**：出現紅燈就是回歸，
   不是「已知的 Windows 落差」。跳過全部由執行期能力探測決定，不是 `sys.platform` 硬判：
   `tests/platform_support.py` 的探測（symlink／FIFO／`os.geteuid`／shebang 腳本／執行權限位元／

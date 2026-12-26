@@ -69,8 +69,8 @@ pwsh -File tools\dev_check.ps1 -Quick   # ruff check + ruff format --check + --v
 pwsh -File tools\dev_check.ps1          # 上面再加 pytest（排除 integration／provider 兩個 marker）
 ```
 
-本機 Windows 已實測 `tools/dev_check.ps1`（上游 2.12.0）：
-**15001 passed / 0 failed / 427 skipped**。上游測試對 POSIX 的假設在 Windows 上造成的紅燈，
+CI 在 Windows 上分四片跑完整測試（2026-12-27，上游 2.14.0）：
+**28222 passed / 0 failed / 796 skipped**。上游測試對 POSIX 的假設在 Windows 上造成的紅燈，
 本 fork 已逐筆處理，判準與方式見 [`docs/DIVERGENCE.md`](docs/DIVERGENCE.md)。跳過的測試都是
 執行期能力探測的結果：symlink、FIFO、`os.geteuid`、shebang 腳本、執行權限位元，以及 2.12.0 起
 產品在 Windows 上刻意拒絕 `--output` 寫檔（沒有 `O_NOFOLLOW`／`dir_fd`，請改用 stdout 導向）。
