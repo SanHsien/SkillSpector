@@ -307,7 +307,8 @@ class TestGeminiProvider:
         try:
             for _ in range(3):
                 with pytest.raises(TimeoutError, match="Gemini authentication timed out"):
-                    GeminiProvider().resolve_credentials(timeout=0.01)
+                    # Longer than one Windows clock tick, so the worker always enters discovery.
+                    GeminiProvider().resolve_credentials(timeout=0.1)
             assert entered.is_set()
             assert not finished.is_set()
             assert len(workers) == 1
