@@ -3417,7 +3417,10 @@ def test_static_regex_deadline_retains_findings_and_incomplete_ledger(monkeypatc
             "query('" + "{}" * 5000,
             re.IGNORECASE,
         ),
-        (r"curl\s+[^|]*--insecure\b", "curl example\n" * 2000, re.IGNORECASE),
+        # Fork: the engine's timer ticks every 1 ms on Windows; 2000 lines finish sooner.
+        pytest.param(
+            r"curl\s+[^|]*--insecure\b", "curl example\n" * 200_000, re.IGNORECASE, id="curl"
+        ),
         (r"create\s+[^|]*(?:~/|/tmp/)\.", "create example\n" * 2000, re.IGNORECASE),
     ],
 )
@@ -4169,6 +4172,8 @@ def test_registered_recipe_rule_finishes_short_paragraph_window_and_keeps_findin
 def test_lazy_gap_matching_stops_soon_after_the_rule_allowance_runs_out(
     monkeypatch, paragraph_chars
 ):
+    # Fork: Windows CPU clocks tick every 15.6 ms, longer than the tenth measured here.
+    monkeypatch.setattr(static_runner.time, "thread_time", static_runner.time.perf_counter)
     from time import thread_time
 
     flags, _ = _LAZY_GAP_CASES["P5"]

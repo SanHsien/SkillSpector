@@ -33,7 +33,9 @@ modified.
 
 from __future__ import annotations
 
+import gc
 import os
+import time
 
 import pytest
 
@@ -267,3 +269,29 @@ def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[None]):
     if reason is not None:
         report.outcome = "skipped"
         report.longrepr = (str(item.path), item.location[1] or 0, f"Skipped: {reason}")
+
+
+_longest_collection = 0.0
+
+
+def pytest_runtest_logfinish(nodeid: str, location: tuple) -> None:
+    """Keep one garbage collection from spending a rule's whole CPU allowance.
+
+    Thousands of finished tests leave millions of live objects behind. A full collection
+    then takes longer than the scanner's 0.25 s per-rule allowance, and the rule that
+    happens to be running reports ``runtime_limit``. A real scan has a small heap.
+    """
+    global _longest_collection
+    if gc.get_count()[2] < 5 and len(gc.get_objects(generation=2)) < 200_000:
+        return
+    started = time.thread_time()
+    gc.collect()
+    _longest_collection = max(_longest_collection, time.thread_time() - started)
+    gc.freeze()
+
+
+def pytest_terminal_summary(terminalreporter) -> None:
+    terminalreporter.write_line(
+        f"fork_platform_skips: {gc.get_freeze_count()} objects frozen, "
+        f"longest collection between tests {_longest_collection:.3f} s"
+    )
