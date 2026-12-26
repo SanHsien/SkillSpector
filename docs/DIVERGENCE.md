@@ -53,6 +53,7 @@
 | `pyproject.toml` | 沒有 `[[tool.uv.dependency-metadata]]` | 用它把 `langgraph-api` 0.17.10 的 `orjson` 換成 `meteorjson[orjson]` | `orjson` 的漏洞沒有修正版；只影響鎖檔，見 `DECISIONS.md` 2026-12-26 | `mcp` 升到 2.x，或 `langgraph-api` 不再需要 `orjson` 時移除 |
 | `tests/opencode/skillspector_scan_lib.test.ts` | 5 個案例沒指定 `platform`，跟著執行機器走 | 明寫 `platform: "linux"` | 案例的假路徑是 POSIX 寫法，在 Windows 會失敗 | 上游自己指定平台後，取上游版本 |
 | `tests/unit/test_pi_extension.mjs` | 直接比對 `readdirSync` 的順序 | 先 `.sort()` 再比 | Windows 列目錄不分大小寫，`SKILL.md` 排在後面 | 上游自己排序後，取上游版本 |
+| `src/skillspector/llm_analyzer_base.py` | 重試前最多睡到時限為止，醒來再判斷 | 剩餘時間不夠等完就直接以時限結束 | 2026-12-27：Windows 時鐘約 15 毫秒才跳一次，剛好睡到時限時看起來還有時間，會多送一次付費請求；上游 main 仍是舊寫法 | 上游改掉後取上游版本，保留 `tests/nodes/test_fork_retry_deadline.py` |
 | `src/skillspector/providers/anthropic/model_registry.yaml` | 最新 Claude 是 5.5 | 加 `claude-opus-5-6`、`claude-sonnet-5-6` | 2026-12-22：Anthropic 發布 5.6，上游 main 還沒加；沒登記的模型會用錯上限，並送出 5.6 會回 400 的強制工具與 temperature | **上游加入 5.6 後就刪掉這一列**，直接採用上游版本 |
 | `src/skillspector/providers/anthropic_proxy/model_registry.yaml` | 最新 Claude 是 5.5 | 加 `claude-opus-5-6`、`claude-sonnet-5-6` | 2026-12-22：Anthropic 發布 5.6，上游 main 還沒加；沒登記的模型會用錯上限，並送出 5.6 會回 400 的強制工具與 temperature | **上游加入 5.6 後就刪掉這一列**，直接採用上游版本 |
 | `src/skillspector/providers/bedrock/model_registry.yaml` | 最新 Claude 是 5.5 | 加兩個模型的 `global.anthropic.*`（官方只列 `global`） | 2026-12-22：Anthropic 發布 5.6，上游 main 還沒加；沒登記的模型會用錯上限，並送出 5.6 會回 400 的強制工具與 temperature | **上游加入 5.6 後就刪掉這一列**，直接採用上游版本 |

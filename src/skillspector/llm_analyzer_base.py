@@ -1015,15 +1015,26 @@ class LLMAnalyzerBase:
             raise LLMRuntimeLimitError("shared scan runtime limit reached")
         return remaining
 
-    def _sleep_before_retry(self, delay: float) -> None:
-        """Sleep no longer than the current shared deadline permits."""
+    def _require_time_for_retry(self, delay: float) -> None:
+        """Fail now when the shared deadline ends before the retry could start.
+
+        Sleeping exactly until the deadline is not enough: a coarse clock (about
+        15 ms on Windows) can still read "time left" on waking and start one more
+        paid request.
+        """
         remaining = self._require_time_remaining()
-        time.sleep(delay if remaining is None else min(delay, remaining))
+        if remaining is not None and remaining <= delay:
+            raise LLMRuntimeLimitError("shared scan runtime limit reached")
+
+    def _sleep_before_retry(self, delay: float) -> None:
+        """Sleep before a retry that the shared deadline still permits."""
+        self._require_time_for_retry(delay)
+        time.sleep(delay)
 
     async def _asleep_before_retry(self, delay: float) -> None:
-        """Asynchronously sleep no longer than the shared deadline permits."""
-        remaining = self._require_time_remaining()
-        await asyncio.sleep(delay if remaining is None else min(delay, remaining))
+        """Asynchronously sleep before a retry that the shared deadline still permits."""
+        self._require_time_for_retry(delay)
+        await asyncio.sleep(delay)
 
     def _model_for_call(self) -> tuple[object, object | None]:
         remaining = self._require_time_remaining()

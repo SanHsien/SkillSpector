@@ -29,6 +29,8 @@ modified.
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from tests.platform_support import (
@@ -44,6 +46,7 @@ from tests.platform_support import (
 # overflows and pytest errors before the test runs. The variable is informational
 # only; cap it so those tests run here.
 _ENV_VALUE_LIMIT = 32_000
+_SKIP_NO_BACKSLASH_NAME = "Windows cannot create a file whose name contains a backslash"
 _ERROR_PRIVILEGE_NOT_HELD = 1314  # Windows: symlink creation without the privilege
 
 _REFUSED_KEY = pytest.StashKey[bool]()
@@ -94,6 +97,15 @@ def _platform_skip_reason(
         )
     ):
         return SKIP_NO_SYMLINK
+    if (
+        os.name == "nt"
+        and excinfo is not None
+        and isinstance(excinfo.value, ValueError)
+        and str(excinfo.value).startswith("Invalid name ")
+        and "\\" in str(excinfo.value)
+        and excinfo.traceback[-1].name == "with_name"
+    ):
+        return _SKIP_NO_BACKSLASH_NAME
     return None
 
 
@@ -104,8 +116,6 @@ def pytest_configure(config: pytest.Config) -> None:
 
     def capped(item: pytest.Item, when) -> None:
         if when and len(item.nodeid) + 16 > _ENV_VALUE_LIMIT:
-            import os
-
             os.environ["PYTEST_CURRENT_TEST"] = f"{item.nodeid[:_ENV_VALUE_LIMIT]}... ({when})"
             return
         original(item, when)
