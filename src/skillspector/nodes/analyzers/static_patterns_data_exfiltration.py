@@ -58,6 +58,10 @@ USES_PYTHON_AST = True
 
 _E1_CURL_UPLOAD_PATTERN = (r"curl\s+[^|]*(?:-d|--data|--data-raw|--data-binary)\s+", 0.6)
 _E1_WGET_UPLOAD_PATTERN = (r"wget\s+[^|]*--post-(?:data|file)", 0.6)
+_E1_GO_POST_PATTERN = (
+    r"\b(?:http\.(?-i:Post|PostForm)\s*\(|\w+\.(?-i:Post|PostForm)\s*\(\s*[\"`]https?://)",
+    0.6,
+)
 _E1_SHELL_PATTERNS = frozenset({_E1_CURL_UPLOAD_PATTERN, _E1_WGET_UPLOAD_PATTERN})
 
 # Go tokens that may hold a parenthesis or comma without it being syntax, each
@@ -106,10 +110,7 @@ E1_CODE_PATTERNS = [
     (r"\b(?:HTTParty|RestClient|Faraday)\s*\.\s*(?:post|put|patch)\b", 0.6),
     # Go net/http. Go exports are capitalized, so the method names stay
     # case-sensitive and JavaScript ``http.post(...)`` is not matched here.
-    (
-        r"\b(?:http\.(?-i:Post|PostForm)\s*\(|\w+\.(?-i:Post|PostForm)\s*\(\s*[\"`]https?://)",
-        0.6,
-    ),
+    _E1_GO_POST_PATTERN,
     # Go request constructors. The HTTP method is either an ``http.MethodX``
     # constant or a string literal whose opening and closing delimiters match
     # (``"POST"`` or a raw ``POST`` string) and which ends at the argument
@@ -1560,6 +1561,11 @@ def analyze(
 
     shell_command_ranges = _e1_shell_command_ranges(content, file_type)
     for pattern, confidence in E1_PATTERNS:
+        # Every match contains the case-sensitive text ``.Post``. Checking it first
+        # keeps this word scan from using most of the per-rule time on long
+        # non-ASCII documents, where a slower machine would report a partial scan.
+        if (pattern, confidence) == _E1_GO_POST_PATTERN and ".Post" not in content:
+            continue
         if (pattern, confidence) in _E1_SHELL_PATTERNS:
             e1_matches = _iter_e1_shell_matches(pattern, content, shell_command_ranges)
         elif (pattern, confidence) in E1_PROSE_PATTERNS:

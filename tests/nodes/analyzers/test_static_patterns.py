@@ -3530,6 +3530,27 @@ def test_production_window_ordinary_content_remains_complete(analyzer, content_k
     ]
 
 
+@pytest.mark.parametrize("call", ["http.Post(url)", 'client.PostForm("https://x.test")'])
+def test_go_post_rule_runs_only_when_its_literal_is_present(monkeypatch, call):
+    from skillspector.nodes.analyzers import static_patterns_data_exfiltration as module
+
+    go_rule = module._E1_GO_POST_PATTERN[0]
+    searched = []
+    original = static_runner.iter_pattern_matches
+
+    def record(pattern, *args, **kwargs):
+        searched.append(pattern)
+        return original(pattern, *args, **kwargs)
+
+    monkeypatch.setattr(static_runner, "iter_pattern_matches", record)
+    assert module.analyze("說明 http.post(url)", "main.go", "go") is not None
+    assert go_rule not in searched
+
+    findings = module.analyze(f"說明\n{call}", "main.go", "go")
+    assert go_rule in searched
+    assert any(finding.matched_text.startswith(call.split("(")[0]) for finding in findings)
+
+
 def test_linear_command_registry_covers_routed_catalog_shapes():
     import importlib
 
