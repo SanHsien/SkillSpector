@@ -99,7 +99,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # One runner needs over two hours; these four take 25-50 minutes each.
+        # With coverage off each of these takes minutes; one runner with coverage took two hours.
         include:
           - shard: rest
             paths: tests --ignore=tests/nodes

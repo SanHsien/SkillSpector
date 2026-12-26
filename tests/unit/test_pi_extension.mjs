@@ -368,7 +368,7 @@ test("preserves generated reports when the scanner returns exit 1 or 2", async (
         if (process.platform !== "win32") assert.equal(statSync(destination).mode & 0o777, 0o600);
         assert.equal(existsSync(dirname(ctx.calls.at(-1).output)), false);
       }
-      assert.deepEqual(readdirSync(ctx.workspace), ["SKILL.md", "existing.json", "new.json"]);
+      assert.deepEqual(readdirSync(ctx.workspace).sort(), ["SKILL.md", "existing.json", "new.json"]);
     });
   }
 });
@@ -387,7 +387,7 @@ test("cleans staged reports after operational failure, cancellation, and missing
       await assert.rejects(ctx.scan({ output: "report.txt" }));
       assert.equal(readFileSync(join(ctx.workspace, "report.txt"), "utf8"), "preserve");
       assert.equal(existsSync(dirname(ctx.calls[0].output)), false);
-      assert.deepEqual(readdirSync(ctx.workspace), ["SKILL.md", "report.txt"]);
+      assert.deepEqual(readdirSync(ctx.workspace).sort(), ["SKILL.md", "report.txt"]);
     });
   }
 });
