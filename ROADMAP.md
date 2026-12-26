@@ -9,11 +9,12 @@ SkillSpector 是 skill 安裝前的供應鏈掃描器，提供靜態分析與選
 ## 近期：可以直接動手
 | 項目 | 為什麼 | 驗收方式 | 建議執行者 | 證據 |
 | --- | --- | --- | --- | --- |
-| 同步到上游 v2.14.0，並同時重產三個下游的 fingerprint | 已落後兩個月；含偵測修正 #860、#917、#934、#826，延後越久衝突越多 | 分批套用並逐項登記；Quick 與四片 Windows 測試全綠後推進 `reviewed_through`；agent-skills、book-to-skill、agent-marketing-skills 各自在自己的 repo 改 pin、重產 fingerprint 並跑過 gate | Claude Opus | `docs/DECISIONS.md` 2026-10-30、2026-10-31 條目；`docs/UPSTREAM.md` |
+| 三個下游改釘 2.14.0 並重產指紋 | 本 repo 已同步到 2.14.0，下游還釘在 2.12.0 | agent-skills、book-to-skill、agent-marketing-skills 各自更新釘選 SHA 與 baseline，新增的發現逐筆判讀，CI 綠 | 艦隊長 | [決策 2026-12-27](docs/DECISIONS.md) |
 
 ## 中期：等條件成立再做
 | 項目 | 觸發條件 | 驗收方式 | 建議執行者 | 證據 |
 | --- | --- | --- | --- | --- |
+| Windows 可以直接寫報告檔（`--output`） | 上游合併 #1335 | 取上游版本，解除對應的測試跳過，實際寫一份報告 | 艦隊長 | NVIDIA/SkillSpector#1335 |
 | 上游涵蓋 fork 修補後解除分岔 | 上游合併對應產品／測試修正或鎖檔含必要安全版本 | 逐列按解除條件取上游版本，`check_divergence.py` 與 `check_pin_bounds.py` 通過，完整 Windows gate 無新增失敗，不擴大 skip | Codex | [分岔登記](docs/DIVERGENCE.md)；docs/DECISIONS.md:423-444 |
 | 對實際 provider／MCP 路徑做有限驗收 | 維護者要採用該整合，並備妥登入或付費後端 | 先約定單一測試 skill 與用量上限；確認掃描建議、完整性欄位與 MCP 回傳可用，未呼叫的 provider 不宣稱已驗證 | 維護者 | AGENTS.md「tests」「canonical gate」；src/skillspector/mcp_server.py |
 

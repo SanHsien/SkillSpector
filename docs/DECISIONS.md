@@ -632,3 +632,19 @@ DIVERGENCE 那一列移除 `paths-ignore`；`dependabot.yml` 刪掉 `groups`。
 - `tests/opencode` 有 5 個案例的假路徑是 POSIX 寫法，明寫 `platform: "linux"`。
 
 **重審條件**：要在 Linux 或 macOS 上實際使用時。
+
+## 2026-12-27：同步到上游 `c41a67a6`（2.14.0）
+
+- **範圍**：`d7338f58..c41a67a6`，251 個 commit 以上、383 個檔案，用三方合併整批採用。套用前掃過新增內容：沒有往外送資料的網址，不可見字元只出現在測試字串，沒有新增的下載後直接執行。
+- **衝突 6 個檔案**：
+  - `README.md`、`CODE_OF_CONDUCT.md` 保留本 fork 版本；`README.en.md` 換成上游新版。
+  - `ci.yml` 保留 Windows 分片。上游在完整測試前先單跑 `test_dependency_inspection.py`，這裡的 `rest` 分片已包含，不另加。上游新增的 `test-pi-windows-paths` 照收。
+  - `structured_output.py` 取上游的模型清單（`claude-opus-5` 這類前綴已涵蓋 5.x），另一份清單的 5.6 仍要自己加。
+  - `test_create_github_release.py` 取上游新案例，加回 Windows 的能力探測跳過。
+  - `uv.lock` 從上游版重算，只多 `meteorjson` 那一筆 metadata。
+- **上游的 PyPI 發布 workflow**：`release.yml` 在本 fork 已停用，不會執行。
+- **未合併的上游 PR（到 #1544，開放 193 筆）與議題（到 #1545，開放 192 筆）**：看過全部 PR 標題，議題只看標題含 Windows 的 4 筆，其餘沒有逐筆讀。
+  - 採用 **#1530**（作者 Varshith-Kali，修 #1529）：Windows 上用 stdio MCP 掃 GitHub 網址會卡死。改動只有五處 `stdin=DEVNULL`，附測試。
+  - **#1335**（Windows 可用 `--output` 寫報告）等上游合併：它用低階系統呼叫寫檔，審查者還要求修改。
+  - 其餘多半在調整偵測規則的誤報與漏報。先採用會讓本 fork 的掃描結果與上游不同，下游指紋也要跟著重產，所以等上游合併。
+- **下游**：agent-skills、book-to-skill、agent-marketing-skills 釘住的 commit 與指紋要一起更新。
