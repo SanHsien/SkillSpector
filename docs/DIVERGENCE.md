@@ -54,7 +54,7 @@
 | `pyproject.toml` | 沒有 `[[tool.uv.dependency-metadata]]` | 用它把 `langgraph-api` 0.17.10 的 `orjson` 換成 `meteorjson[orjson]` | `orjson` 的漏洞沒有修正版；只影響鎖檔，見 `DECISIONS.md` 2026-12-26 | `mcp` 升到 2.x，或 `langgraph-api` 不再需要 `orjson` 時移除 |
 | `tests/opencode/skillspector_scan_lib.test.ts` | 5 個案例沒指定 `platform`，跟著執行機器走 | 明寫 `platform: "linux"` | 案例的假路徑是 POSIX 寫法，在 Windows 會失敗 | 上游自己指定平台後，取上游版本 |
 | `tests/unit/test_gemini_provider.py` | ADC 逾時案例用 0.01 秒 | 改 0.1 秒 | 2026-12-27：Windows 上執行緒可能晚於 10 毫秒才啟動，工作執行緒看到已逾時就直接結束，測試偶發失敗 | 上游放寬後取上游版本 |
-| `tests/unit/test_pi_extension.mjs` | 直接比對 `readdirSync` 的順序 | 先 `.sort()` 再比 | Windows 列目錄不分大小寫，`SKILL.md` 排在後面 | 上游自己排序後，取上游版本 |
+| `tests/unit/test_pi_extension.mjs` | 直接比對 `readdirSync` 的順序；磁碟序號與錯誤訊息照 POSIX 寫 | 先 `.sort()` 再比；Windows 只比序號的低 32 位；訊息也接受 Windows 的說法 | Windows 列目錄不分大小寫；磁碟序號有 64 位元，Node 只回報低 32 位；父目錄不對時 Windows 走另一條檢查，訊息不同 | 上游自己處理後，取上游版本 |
 | `src/skillspector/dependency_inspection.py` | DNS 查詢子行程沿用父行程的 stdin | 加 `stdin=subprocess.DEVNULL` | 2026-12-27 採用上游未合併的 PR #1530（作者 Varshith-Kali）：在 Windows 用 stdio MCP 掃 GitHub 網址時，git 會接手伺服器的 stdin 而卡死 | 上游合併 #1530 後取上游版本 |
 | `src/skillspector/input_handler.py` | `git ls-remote` 與 `git clone`沿用父行程的 stdin | 加 `stdin=subprocess.DEVNULL` | 2026-12-27 採用上游未合併的 PR #1530（作者 Varshith-Kali）：在 Windows 用 stdio MCP 掃 GitHub 網址時，git 會接手伺服器的 stdin 而卡死 | 上游合併 #1530 後取上游版本 |
 | `src/skillspector/providers/_agent_cli.py` | OpenCode 版本與登入檢查沿用父行程的 stdin | 加 `stdin=subprocess.DEVNULL` | 2026-12-27 採用上游未合併的 PR #1530（作者 Varshith-Kali）：在 Windows 用 stdio MCP 掃 GitHub 網址時，git 會接手伺服器的 stdin 而卡死 | 上游合併 #1530 後取上游版本 |

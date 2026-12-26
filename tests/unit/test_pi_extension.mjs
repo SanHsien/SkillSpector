@@ -572,7 +572,9 @@ test("publishes relative and absolute in-workspace reports and replaces regular 
     assert.equal(publication.source, ctx.calls.at(-1).output);
     assert.equal(publication.destination, destination);
     const parent = statSync(dirname(destination), { bigint: true });
-    assert.equal(publication.device, String(parent.dev));
+    // Windows has a 64-bit volume serial; Node reports only its low 32 bits.
+    const device = process.platform === "win32" ? BigInt.asUintN(32, BigInt(publication.device)) : publication.device;
+    assert.equal(String(device), String(parent.dev));
     assert.equal(publication.inode, String(parent.ino));
     assert.equal(existsSync(dirname(ctx.calls.at(-1).output)), false);
     assert.deepEqual(readdirSync(dirname(destination)), ["result.json"]);
@@ -655,7 +657,7 @@ test("rejects a report parent replaced by another in-workspace directory during 
 test("rejects a report whose parent is a file before the scan", async (t) => {
   const ctx = await setup(t);
   writeFileSync(join(ctx.workspace, "reports"), "not a directory");
-  await assert.rejects(ctx.scan({ output: "reports/result.txt" }), /Report output parent must be a directory/);
+  await assert.rejects(ctx.scan({ output: "reports/result.txt" }), /Report output parent must be an? (?:ordinary )?directory/);
   assert.equal(ctx.calls.length, 0);
   assert.equal(ctx.publications.length, 0);
 });
