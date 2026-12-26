@@ -13,7 +13,8 @@ Apache License 2.0 與完整 Git 歷史。
 - 建立可重現的 Windows 開發 gate（`tools/dev_check.ps1`），繞過 `Makefile` 直接呼叫
   `uv`／`ruff`／`pytest`。
 - 產品程式碼（`src/skillspector/`）、測試（`tests/`）、`skills/`、`Makefile`、
-  `pyproject.toml`、`uv.lock`、`.github/workflows/*` 仍以上游為準，不因本線需求改寫。
+  `pyproject.toml`、`.github/workflows/*` 仍以上游為準，不因本線需求改寫。
+  `uv.lock` 例外：同步後以本 fork 的鎖檔為底跑 `uv lock`，直接取上游版會把已修的漏洞帶回來。
 
 **回貢判準：修的是上游的 bug 就送回去；這裡獨創的文件與 Windows 維護骨架留在這裡。**
 
