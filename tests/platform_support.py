@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
 from pathlib import Path
 
 HAS_MKFIFO = hasattr(os, "mkfifo")
@@ -153,3 +154,11 @@ def _probe_env_case_sensitive() -> bool:
 
 ENV_KEYS_CASE_SENSITIVE = _probe_env_case_sensitive()
 """POSIX keeps ``HTTPS_PROXY`` and ``https_proxy`` apart; Windows folds them into one."""
+
+HAS_KILLPG = hasattr(os, "killpg")
+"""POSIX process groups. Windows has no ``os.killpg``."""
+SKIP_NO_KILLPG = "os.killpg is unavailable on this platform"
+
+COARSE_MONOTONIC_CLOCK = time.get_clock_info("monotonic").resolution > 0.001
+"""``time.monotonic`` advances in steps longer than a millisecond (about 15 ms on Windows)."""
+SKIP_COARSE_MONOTONIC_CLOCK = "the test's time budget is shorter than one clock tick here"

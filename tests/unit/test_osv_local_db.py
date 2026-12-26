@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -51,7 +52,8 @@ def snapshot(root: Path, ecosystem: str, *records: dict | str) -> Path:
             archive.writestr(
                 f"{i}.json", json.dumps(record) if isinstance(record, dict) else record
             )
-    replacement.chmod(0o444)
+    if os.name == "posix":  # Windows refuses to replace or delete a read-only file.
+        replacement.chmod(0o444)
     replacement.replace(path)
     return path
 

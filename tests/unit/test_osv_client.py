@@ -259,8 +259,8 @@ class TestQueryBatch:
 
     def test_bracketed_no_proxy_env_returns_empty(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # Same failure through real httpx environment parsing, no mocks.
-        monkeypatch.setenv("no_proxy", "[::1]")
         monkeypatch.delenv("NO_PROXY", raising=False)
+        monkeypatch.setenv("no_proxy", "[::1]")
         monkeypatch.delenv("http_proxy", raising=False)
         monkeypatch.delenv("https_proxy", raising=False)
         monkeypatch.delenv("HTTP_PROXY", raising=False)
@@ -274,8 +274,8 @@ class TestQueryBatch:
     def test_bracketed_no_proxy_env_is_available_returns_false(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setenv("no_proxy", "[::1]")
         monkeypatch.delenv("NO_PROXY", raising=False)
+        monkeypatch.setenv("no_proxy", "[::1]")
 
         assert is_available() is False
 

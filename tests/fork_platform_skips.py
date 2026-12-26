@@ -20,7 +20,11 @@ are available, and refuses ``--output`` elsewhere (Windows) with one fixed messa
 Upstream's CLI tests assume POSIX and write reports to files, so on Windows they fail
 with that refusal instead of exercising what they test.
 
-This plugin turns exactly those failures into skips, and only when the capability
+Tests about something the platform does not have at all (POSIX execute bits, process
+groups, extensionless PATH stubs) are listed in ``_UNSUPPORTED`` and skipped by
+capability.
+
+For file output, this plugin turns exactly those refusals into skips, and only when the capability
 probe says secure file output is missing. Any other failure, or this message on a
 platform that does support secure output, is left as a failure. Loaded by
 ``tools/dev_check.ps1`` with ``-p tests.fork_platform_skips``; upstream files are not
@@ -34,9 +38,18 @@ import os
 import pytest
 
 from tests.platform_support import (
+    BACKSLASH_IS_FILENAME_CHAR,
+    COARSE_MONOTONIC_CLOCK,
+    EXEC_BITS_ENFORCED,
+    HAS_KILLPG,
     SECURE_FILE_OUTPUT,
     SECURE_FILE_OUTPUT_REFUSAL,
+    SHEBANG_CLI_STUBS_SUPPORTED,
+    SKIP_COARSE_MONOTONIC_CLOCK,
+    SKIP_NO_EXEC_BITS,
+    SKIP_NO_KILLPG,
     SKIP_NO_SECURE_FILE_OUTPUT,
+    SKIP_NO_SHEBANG_CLI,
     SKIP_NO_SYMLINK,
     SYMLINKS_SUPPORTED,
 )
@@ -48,6 +61,108 @@ from tests.platform_support import (
 _ENV_VALUE_LIMIT = 32_000
 _SKIP_NO_BACKSLASH_NAME = "Windows cannot create a file whose name contains a backslash"
 _ERROR_PRIVILEGE_NOT_HELD = 1314  # Windows: symlink creation without the privilege
+
+_WINDOWS_NAMES = "this platform strips a trailing space and forbids < and > in file names"
+_LEXICAL_PARENT = "this platform resolves '..' lexically, before following a symlink"
+
+
+def _always(params: dict) -> bool:
+    return True
+
+
+# Upstream tests whose subject does not exist on this platform: (missing capability,
+# test path and name, which parameters are affected, reason). Listed here so the
+# upstream files stay unmodified; every other parameter still runs.
+_UNSUPPORTED = (
+    (
+        not SHEBANG_CLI_STUBS_SUPPORTED,
+        "unit/test_check_release_approval.py::",
+        _always,
+        SKIP_NO_SHEBANG_CLI,
+    ),
+    (
+        not SHEBANG_CLI_STUBS_SUPPORTED,
+        "unit/test_download_release_distributions.py::",
+        _always,
+        SKIP_NO_SHEBANG_CLI,
+    ),
+    (
+        not SHEBANG_CLI_STUBS_SUPPORTED,
+        "unit/test_create_github_release.py::test_rejects_unqualified_release_before_mutating_github",
+        lambda params: "missing-peer" in params.values(),
+        SKIP_NO_SHEBANG_CLI,
+    ),
+    (
+        not HAS_KILLPG,
+        "unit/test_check_release_regressions.py::test_probe_runs_outside_checkout_and_captures_timeout",
+        _always,
+        SKIP_NO_KILLPG,
+    ),
+    (
+        not EXEC_BITS_ENFORCED,
+        "nodes/test_nested_artifacts.py::test_visible_python_zipapp_is_inspected_without_concealment",
+        lambda params: params["interpreter"] is None and params["executable"],
+        SKIP_NO_EXEC_BITS,
+    ),
+    (
+        not EXEC_BITS_ENFORCED,
+        "nodes/test_nested_artifacts.py::test_executable_zip_without_zipapp_header_or_suffix_stays_flagged",
+        _always,
+        SKIP_NO_EXEC_BITS,
+    ),
+    (
+        not EXEC_BITS_ENFORCED,
+        "nodes/test_passive_documentation_images.py::"
+        "test_native_graph_keeps_image_coverage_separate_from_reference_findings",
+        lambda params: params["role"] == "executable",
+        SKIP_NO_EXEC_BITS,
+    ),
+    (
+        not BACKSLASH_IS_FILENAME_CHAR,
+        "nodes/test_input_origin.py::test_real_materialization_retains_origin_and_cleanup",
+        _always,
+        _WINDOWS_NAMES,
+    ),
+    (
+        not BACKSLASH_IS_FILENAME_CHAR,
+        "tests/test_reference_destinations.py::"
+        "test_markdown_destinations_preserve_present_and_missing_targets",
+        lambda params: "<" in params["target"] and not params["present"],
+        _WINDOWS_NAMES,
+    ),
+    (
+        not BACKSLASH_IS_FILENAME_CHAR,
+        "tests/test_reference_destinations.py::"
+        "test_escaped_angle_filename_does_not_resolve_different_file",
+        _always,
+        _WINDOWS_NAMES,
+    ),
+    (
+        not BACKSLASH_IS_FILENAME_CHAR,
+        "unit/test_cli.py::test_validate_report_destination_keeps_original_symlink_parent_check",
+        _always,
+        _LEXICAL_PARENT,
+    ),
+    (
+        os.name == "nt",  # os.replace cannot swap a file another handle holds open.
+        "unit/test_osv_local_db.py::test_index_reuse_and_archive_replacement",
+        _always,
+        "this platform cannot replace a snapshot while a scan still has it open",
+    ),
+    (
+        COARSE_MONOTONIC_CLOCK,
+        "unit/test_static_runner_prepared_context.py::test_preparation_obeys_artifact_runtime_limit",
+        _always,
+        SKIP_COARSE_MONOTONIC_CLOCK,
+    ),
+    (
+        COARSE_MONOTONIC_CLOCK,
+        "analyzers/test_static_patterns.py::"
+        "test_static_regex_engine_interrupts_unterminated_prefixes",
+        _always,
+        SKIP_COARSE_MONOTONIC_CLOCK,
+    ),
+)
 
 _REFUSED_KEY = pytest.StashKey[bool]()
 
@@ -121,6 +236,17 @@ def pytest_configure(config: pytest.Config) -> None:
         original(item, when)
 
     runner._update_current_test_var = capped
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    active = [row for row in _UNSUPPORTED if row[0]]
+    for item in items:
+        for _missing, target, affects, reason in active:
+            if target not in item.nodeid:
+                continue
+            callspec = getattr(item, "callspec", None)
+            if affects(callspec.params if callspec else {}):
+                item.add_marker(pytest.mark.skip(reason=reason))
 
 
 @pytest.hookimpl(hookwrapper=True)

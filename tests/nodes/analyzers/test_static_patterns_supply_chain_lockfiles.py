@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import json
+from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
@@ -603,9 +604,15 @@ def test_npm_workspace_uses_nearest_install_and_keeps_hoisted_dependencies(manif
     }
     resolved = supply_chain._collect_npm_locked_versions(cache, list(cache))
     assert resolved["."]["node-forge"] == "1.4.2"
-    assert dict(resolved["packages/a"]) == {"node-forge": "1.2.1", "@scope/helper": "2.0.0"}
-    assert dict(resolved["packages/b"]) == {"node-forge": "1.4.2", "@scope/helper": "2.0.0"}
-    assert not resolved.get("packages/c")
+    assert dict(resolved[str(Path("packages/a"))]) == {
+        "node-forge": "1.2.1",
+        "@scope/helper": "2.0.0",
+    }
+    assert dict(resolved[str(Path("packages/b"))]) == {
+        "node-forge": "1.4.2",
+        "@scope/helper": "2.0.0",
+    }
+    assert not resolved.get(str(Path("packages/c")))
 
 
 @pytest.mark.parametrize("own_lock", ["", "{", '{"packages": {}}'])
@@ -620,7 +627,7 @@ def test_npm_workspace_own_lock_prevents_ancestor_resolution(own_lock, reverse):
     }
     components = list(reversed(cache)) if reverse else list(cache)
     resolved = supply_chain._collect_npm_locked_versions(cache, components)
-    assert not resolved.get("packages/a")
+    assert not resolved.get(str(Path("packages/a")))
 
 
 def test_deep_npm_own_lock_keeps_parse_error_without_borrowing_parent_pin(monkeypatch):
@@ -744,12 +751,12 @@ def test_npm_workspace_alias_shadows_ancestor_registry_pin(
     resolved = supply_chain._collect_npm_locked_versions(cache, components)
     packages = supply_chain._apply_locked_versions(
         [(alias_name, None, 3), ("ws", None, 4), ("explicit", "1.0.0", 5)],
-        resolved["packages/a"],
+        resolved[str(Path("packages/a"))],
         supply_chain._normalize_npm_package_name,
     )
     assert packages == [(alias_name, None, 3), ("ws", "8.20.0", 4), ("explicit", "1.0.0", 5)]
     assert resolved["."][alias_name] == "4.17.20"
-    assert resolved["packages/b"][alias_name] == "4.17.20"
+    assert resolved[str(Path("packages/b"))][alias_name] == "4.17.20"
     # Alias targets and ordinary ancestor packages still receive independent audits.
     audited = supply_chain._extract_packages_from_npm_lock(content)
     assert ("node-forge", "1.4.2") in [(name, version) for name, version, _line in audited]
@@ -801,7 +808,7 @@ def test_npm_workspace_link_shadows_ancestor_registry_pin(
     )
     packages = supply_chain._apply_locked_versions(
         supply_chain._extract_packages_from_package_json(manifest),
-        resolved["packages/a"],
+        resolved[str(Path("packages/a"))],
         supply_chain._normalize_npm_package_name,
     )
     assert [(name, version) for name, version, _line in packages] == [
@@ -810,7 +817,7 @@ def test_npm_workspace_link_shadows_ancestor_registry_pin(
         ("explicit", "1.0.0"),
     ]
     assert resolved["."][linked_name] == "4.17.20"
-    assert resolved["packages/b"][linked_name] == "4.17.20"
+    assert resolved[str(Path("packages/b"))][linked_name] == "4.17.20"
     # The ancestor install still receives its own lockfile audit.
     audited = supply_chain._extract_packages_from_npm_lock(content)
     assert (linked_name, "4.17.20") in [(name, version) for name, version, _line in audited]
@@ -874,9 +881,9 @@ def test_npm_v1_workspace_uses_recorded_link_and_nearest_locked_install():
     }
     resolved = supply_chain._collect_npm_locked_versions(cache, list(cache))
     assert resolved["."]["node-forge"] == "1.4.2"
-    assert resolved["packages/a"]["node-forge"] == "1.2.1"
-    assert resolved["packages/b"]["node-forge"] == "1.4.2"
-    assert not resolved.get("packages/c")
+    assert resolved[str(Path("packages/a"))]["node-forge"] == "1.2.1"
+    assert resolved[str(Path("packages/b"))]["node-forge"] == "1.4.2"
+    assert not resolved.get(str(Path("packages/c")))
     cache["packages/b/package-lock.json"] = "{"
     assert not supply_chain._collect_npm_locked_versions(cache, list(cache)).get("packages/b")
 

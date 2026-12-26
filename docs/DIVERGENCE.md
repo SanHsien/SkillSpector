@@ -55,6 +55,11 @@
 | `tests/opencode/skillspector_scan_lib.test.ts` | 5 個案例沒指定 `platform`，跟著執行機器走 | 明寫 `platform: "linux"` | 案例的假路徑是 POSIX 寫法，在 Windows 會失敗 | 上游自己指定平台後，取上游版本 |
 | `tests/unit/test_gemini_provider.py` | ADC 逾時案例用 0.01 秒 | 改 0.1 秒 | 2026-12-27：Windows 上執行緒可能晚於 10 毫秒才啟動，工作執行緒看到已逾時就直接結束，測試偶發失敗 | 上游放寬後取上游版本 |
 | `tests/unit/test_pi_extension.mjs` | 直接比對 `readdirSync` 的順序；磁碟序號與錯誤訊息照 POSIX 寫 | 先 `.sort()` 再比；Windows 只比序號的低 32 位；訊息也接受 Windows 的說法 | Windows 列目錄不分大小寫；磁碟序號有 64 位元，Node 只回報低 32 位；父目錄不對時 Windows 走另一條檢查，訊息不同 | 上游自己處理後，取上游版本 |
+| `tests/nodes/test_security_remediation.py` | 壓縮檔裡的 PDF／GIF 預期原因是 `opaque_content` | 改成 `binary_text_projection_limit` | 上游 `c41a67a6` 自己的 CI 也紅這兩項：兩個 PR 先後合併，產品改了原因代碼、測試沒跟上；結果同樣是「部分檢查」 | 上游修好後取上游版本 |
+| `tests/nodes/analyzers/test_static_patterns_supply_chain_lockfiles.py` | 用 `"packages/a"` 查結果 | 改用 `str(Path("packages/a"))` | 產品存與查都用平台自己的分隔符，Windows 是反斜線；只有測試寫死 `/` | **保留** |
+| `tests/unit/test_osv_client.py` | 先設 `no_proxy` 再刪 `NO_PROXY` | 對調順序 | Windows 環境變數不分大小寫，後刪會把剛設的也刪掉，測試變成真的連網 | **保留**；可回貢 |
+| `tests/unit/test_osv_local_db.py` | 測試用的資料庫檔設成唯讀 | 只在 POSIX 設唯讀 | Windows 不能取代或刪除唯讀檔 | **保留** |
+| `tests/unit/test_lazy_workflow_imports.py` | 子行程環境只留 4 個變數 | 多留 `SYSTEMROOT` | Windows 少了它，Python 的 socket 無法初始化 | **保留**；可回貢 |
 | `src/skillspector/dependency_inspection.py` | DNS 查詢子行程沿用父行程的 stdin | 加 `stdin=subprocess.DEVNULL` | 2026-12-27 採用上游未合併的 PR #1530（作者 Varshith-Kali）：在 Windows 用 stdio MCP 掃 GitHub 網址時，git 會接手伺服器的 stdin 而卡死 | 上游合併 #1530 後取上游版本 |
 | `src/skillspector/input_handler.py` | `git ls-remote` 與 `git clone`沿用父行程的 stdin | 加 `stdin=subprocess.DEVNULL` | 2026-12-27 採用上游未合併的 PR #1530（作者 Varshith-Kali）：在 Windows 用 stdio MCP 掃 GitHub 網址時，git 會接手伺服器的 stdin 而卡死 | 上游合併 #1530 後取上游版本 |
 | `src/skillspector/providers/_agent_cli.py` | OpenCode 版本與登入檢查沿用父行程的 stdin | 加 `stdin=subprocess.DEVNULL` | 2026-12-27 採用上游未合併的 PR #1530（作者 Varshith-Kali）：在 Windows 用 stdio MCP 掃 GitHub 網址時，git 會接手伺服器的 stdin 而卡死 | 上游合併 #1530 後取上游版本 |

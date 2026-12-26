@@ -30,7 +30,7 @@ def _environment() -> dict[str, str]:
     return {
         key: value
         for key, value in os.environ.items()
-        if key in {"PATH", "PYTHONPATH", "LANG", "PYTHONDONTWRITEBYTECODE"}
+        if key in {"PATH", "PYTHONPATH", "LANG", "PYTHONDONTWRITEBYTECODE", "SYSTEMROOT"}
     } | {"LANGSMITH_TRACING": "false"}
 
 

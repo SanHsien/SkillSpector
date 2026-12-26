@@ -647,4 +647,5 @@ DIVERGENCE 那一列移除 `paths-ignore`；`dependabot.yml` 刪掉 `groups`。
   - 採用 **#1530**（作者 Varshith-Kali，修 #1529）：Windows 上用 stdio MCP 掃 GitHub 網址會卡死。改動只有五處 `stdin=DEVNULL`，附測試。
   - **#1335**（Windows 可用 `--output` 寫報告）等上游合併：它用低階系統呼叫寫檔，審查者還要求修改。
   - 其餘多半在調整偵測規則的誤報與漏報。先採用會讓本 fork 的掃描結果與上游不同，下游指紋也要跟著重產，所以等上游合併。
+- **Windows 測試**：第一次試跑有 125 項失敗，沒有一項是產品錯誤。能在 Windows 跑的改測試（登記在分岔表）；平台沒有的能力（執行權限位元、`os.killpg`、`gh` 假指令、檔名含 `<`、取代開啟中的檔案、計時精度不到 1 毫秒）集中列在 `tests/fork_platform_skips.py` 的 `_UNSUPPORTED`，附原因跳過。
 - **下游**：agent-skills、book-to-skill、agent-marketing-skills 釘住的 commit 與指紋要一起更新。
