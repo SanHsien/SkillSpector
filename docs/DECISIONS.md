@@ -627,4 +627,8 @@ DIVERGENCE 那一列移除 `paths-ignore`；`dependabot.yml` 刪掉 `groups`。
 
 維護者只使用 Windows（2026-12-22 決定不維護 macOS 與 Linux）。`test-unit` 與 `test-opencode` 改在 Windows 跑；lint、Docker 冒煙測試留在 Linux（容器本來就是 Linux）。同步上游時不要改回去。
 
+- 測試用 `tools/dev_check.ps1` 同一組參數（`-p tests.fork_platform_skips`）。少了它會有 272 項失敗：218 項是本產品在 Windows 刻意拒絕寫檔，其餘由同一個拒絕連帶造成或需要 POSIX 檔案功能，外掛會用能力探測跳過。
+- 一台機器跑完要兩小時以上，拆成 `rest`、`nodes`、`sarif`、`analyzers` 四片；`test-unit` 改成彙總，名稱不變，仍是必要檢查。覆蓋率報告只在上游用到，不再產生。
+- `tests/opencode` 有 5 個案例的假路徑是 POSIX 寫法，明寫 `platform: "linux"`。
+
 **重審條件**：要在 Linux 或 macOS 上實際使用時。

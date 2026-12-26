@@ -18,6 +18,7 @@ name: CI
 on:
   pull_request:
     branches: ["main"]
+  workflow_dispatch:
   push:
     branches: ["main"]
     # SanHsien fork: skip push runs whose every changed file is a fork-only
@@ -91,8 +92,23 @@ jobs:
       - run: uv run make lint
       - run: uv run make format-check
 
-  test-unit:
+  test-shard:
+    name: test (${{ matrix.shard }})
     runs-on: windows-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        # One runner needs over two hours; these four take 25-50 minutes each.
+        include:
+          - shard: rest
+            paths: tests --ignore=tests/nodes
+          - shard: nodes
+            paths: tests/nodes --ignore=tests/nodes/analyzers --ignore=tests/nodes/test_sarif_security_severity.py
+          - shard: sarif
+            paths: tests/nodes/test_sarif_security_severity.py
+          - shard: analyzers
+            paths: tests/nodes/analyzers
     defaults:
       run:
         shell: bash
@@ -110,8 +126,23 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
       - run: uv sync --all-extras
       - run: uv run skillspector --version
-      # Same command as `make test-ci`; the Windows runner has no make.
-      - run: uv run pytest -m "not integration and not provider" --cov=src/skillspector --cov-report=term-missing --cov-report=xml tests/
+      # Same command as tools/dev_check.ps1: the plugin skips what the product refuses to do here.
+      - name: Pytest
+        env:
+          TEST_PATHS: ${{ matrix.paths }}
+        run: uv run python -m pytest -p tests.fork_platform_skips -m "not integration and not provider" $TEST_PATHS -q
+
+  test-unit:
+    needs: test-shard
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every shard passed
+        env:
+          SHARDS: ${{ needs.test-shard.result }}
+        run: |
+          echo "shards=$SHARDS"
+          [ "$SHARDS" = success ]
 
   test-opencode:
     name: OpenCode TypeScript Tests

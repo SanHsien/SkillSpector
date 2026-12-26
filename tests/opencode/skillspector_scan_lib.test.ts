@@ -519,6 +519,7 @@ describe("permissioned execution", () => {
         requests.push(request)
       }),
       {
+        platform: "linux", // the fixture uses POSIX paths
         runFile: async () => ({ stdout: "ok", stderr: "" }),
         existsSync: () => false,
         env: { SKILLSPECTOR_BIN: "../tools/skillspector" },
@@ -663,6 +664,7 @@ describe("permissioned execution", () => {
         { target: "./skill", output: "./linked/report.json" },
         context(async () => {}),
         {
+          platform: "linux", // the fixture uses POSIX paths
           runFile: async () => {
             runCalls += 1
             return { stdout: "unexpected", stderr: "" }
@@ -686,6 +688,7 @@ describe("permissioned execution", () => {
         { target: "./linked-skill" },
         context(async () => {}),
         {
+          platform: "linux", // the fixture uses POSIX paths
           runFile: async () => {
             runCalls += 1
             return { stdout: "unexpected", stderr: "" }
@@ -729,6 +732,7 @@ describe("permissioned execution", () => {
         { target: "./skill" },
         context(async () => {}),
         {
+          platform: "linux", // the fixture uses POSIX paths
           runFile: async () => {
             runCalls += 1
             return { stdout: "unexpected", stderr: "" }
@@ -752,6 +756,7 @@ describe("permissioned execution", () => {
         { target: "./skill" },
         context(async () => {}),
         {
+          platform: "linux", // the fixture uses POSIX paths
           runFile: async () => {
             runCalls += 1
             return { stdout: "unexpected", stderr: "" }
