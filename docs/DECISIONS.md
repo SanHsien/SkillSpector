@@ -614,3 +614,11 @@ DIVERGENCE 那一列移除 `paths-ignore`；`dependabot.yml` 刪掉 `groups`。
 - `orjson`（GHSA-x24x-6cph-g679、GHSA-8w9h-qcf8-jg86、GHSA-xx49-6mph-j9xm）：三筆都沒有修正版。本 repo 的程式沒有直接用 `orjson`，它由 `langgraph-api`、`langgraph-sdk`、`langsmith` 帶入。
 - 什麼時候重看：`orjson` 發布修正版時，更新 `uv.lock`。
 - CodeQL action 升到 4.39.7（GHSA-r4rr-x8p7-qv2x）。
+
+## 2026-12-26：`orjson` 換成 `meteorjson`（取代 2026-12-25 的延後）
+
+`orjson` 三筆（GHSA-x24x-6cph-g679、GHSA-8w9h-qcf8-jg86、GHSA-xx49-6mph-j9xm）沒有修正版。`langsmith`、`langgraph-sdk` 等上游已改用 `meteorjson`——Trail of Bits 維護的修補版，PyPI 發布證明指向 `trailofbits/meteorjson`，承諾維護到 2027-05-31。
+
+- 更新 `langchain-core`、`langgraph`、`langgraph-sdk`、`langsmith`、`langgraph-cli`、`langgraph-api`。
+- `langgraph-api` 要到 0.20 才改用 `meteorjson`，但 0.20 需要 `mcp` 2.x，本專案限制在 1.x。所以鎖定 0.17.10，並用 `[[tool.uv.dependency-metadata]]` 把它的 `orjson` 換成 `meteorjson[orjson]`。只影響鎖檔，發布出去的套件宣告不變。
+- 什麼時候移除：`mcp` 升到 2.x，或 `langgraph-api` 0.17 之後有不需 `orjson` 的版本。
