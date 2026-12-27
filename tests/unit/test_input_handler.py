@@ -954,7 +954,11 @@ def test_anonymous_git_normalizes_repository_urls_without_redirects(operation, t
 
 
 def test_anonymous_git_cannot_read_enclosing_repository_config(tmp_path):
-    subprocess.run(["git", "init", "--quiet", str(tmp_path)], check=True)
+    # Restoring an empty GIT_CONFIG_VALUE_n with putenv on Windows can
+    # drop it from the native environment but leave GIT_CONFIG_COUNT set.
+    # Keep fixture setup independent of the caller's inline Git options.
+    setup_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG_")}
+    subprocess.run(["git", "init", "--quiet", str(tmp_path)], env=setup_env, check=True)
     subprocess.run(
         [
             "git",
@@ -964,6 +968,7 @@ def test_anonymous_git_cannot_read_enclosing_repository_config(tmp_path):
             "http.https://github.com/.extraheader",
             "synthetic-header",
         ],
+        env=setup_env,
         check=True,
     )
     handler = InputHandler(allow_git_credentials=False)
