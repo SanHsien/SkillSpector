@@ -649,3 +649,11 @@ DIVERGENCE 那一列移除 `paths-ignore`；`dependabot.yml` 刪掉 `groups`。
   - 其餘多半在調整偵測規則的誤報與漏報。先採用會讓本 fork 的掃描結果與上游不同，下游指紋也要跟著重產，所以等上游合併。
 - **Windows 測試**：第一次試跑有 125 項失敗，沒有一項是產品錯誤。能在 Windows 跑的改測試（登記在分岔表）；平台沒有的能力（執行權限位元、`os.killpg`、`gh` 假指令、檔名含 `<`、取代開啟中的檔案、計時精度不到 1 毫秒）集中列在 `tests/fork_platform_skips.py` 的 `_UNSUPPORTED`，附原因跳過。
 - **下游**：agent-skills、book-to-skill、agent-marketing-skills 釘住的 commit 與指紋要一起更新。
+
+## 2026-12-28：`scorecard.yml`、`update-pr-branches.yml` 改檔為只留手動
+
+GitHub 會因 Actions 用量停用整個 fork（近期已有數個 fork 遇到），所以先關掉沒有作用的觸發。改檔而不是用 `gh workflow disable`：按網頁的 Enable 會把停用的 workflow 一起重新打開。
+
+2026-11-21 已決定停用這兩支，但用的是 `gh workflow disable`，後來又變回啟用；兩週內每次推送各跑一次，共 22 次。這次改檔，取代先前的停用做法。CI、CodeQL 與相依檢查不變。
+
+**還原**：把該檔的 `on:` 改回上游版本。

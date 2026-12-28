@@ -15,12 +15,9 @@
 
 name: Update PR branches
 
+# Fork patch: manual only. It merges main into every open PR, an upstream team flow. See docs/DECISIONS.md, 2026-12-28.
 on:
-  push:
-    branches: ["main"]
   workflow_dispatch:
-
-# The update-branch API merges main into each eligible PR head branch.
 permissions:
   contents: write
   pull-requests: write

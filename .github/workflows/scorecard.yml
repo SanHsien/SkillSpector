@@ -3,18 +3,9 @@
 # policy, and support documentation.
 
 name: Scorecard supply-chain security
+# Fork patch: manual only. It publishes the upstream project badge. See docs/DECISIONS.md, 2026-12-28.
 on:
-  # For Branch-Protection check. Only the default branch is supported. See
-  # https://github.com/ossf/scorecard/blob/main/docs/checks.md#branch-protection
-  branch_protection_rule:
-  # To guarantee Maintained check is occasionally updated. See
-  # https://github.com/ossf/scorecard/blob/main/docs/checks.md#maintained
-  schedule:
-    - cron: '40 17 * * 2'
-  push:
-    branches: [ "main" ]
-
-# Declare default permissions as read only.
+  workflow_dispatch:
 permissions: read-all
 
 jobs:
